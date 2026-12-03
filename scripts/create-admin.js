@@ -1,6 +1,6 @@
 /**
  * Create (or reset the password of) a panel admin in the users table.
- *   npm run create-admin -- --name "Super Admin" --email admin@softhear.in --password "Strong-Pass-123" [--role Admin|SubAdmin|Employee]
+ *   npm run create-admin -- --name "Super Admin" --email admin@softhear.in --password "" [--role Admin|SubAdmin|Employee]
  */
 require('dotenv').config();
 const mongoose = require('mongoose');
@@ -43,6 +43,6 @@ const arg = (k) => {
     await mongoose.disconnect();
 })().catch(async (e) => {
     console.error(e.message);
-    await mongoose.disconnect().catch(() => {});
+    await mongoose.disconnect().catch(() => { });
     process.exit(1);
 });

@@ -26,7 +26,7 @@ const validateProduct = (data) => {
     const errors = [];
 
     if (!data.title) errors.push({ field: "title", message: "Title is required." });
-    if (!data.variants || !Array.isArray(data.variants)) {
+    if (!data.variants || !Array.isArray(data.variants) || !data.variants.length) {
         errors.push({ field: "variants", message: "At least one variant is required." });
     } else {
         data.variants.forEach((v, i) => {
@@ -40,42 +40,79 @@ const validateProduct = (data) => {
     return errors;
 };
 
+const escRe = (v) => String(v).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').slice(0, 100);
+const parseJson = (v, fallback) => {
+    if (typeof v !== "string") return v ?? fallback;
+    try { return JSON.parse(v); } catch (_) { return fallback; }
+};
+// Only plain product fields can be written (no _id / timestamps / slug injection)
+function productFields(body) {
+    const out = {};
+    if (body.title !== undefined) out.title = String(body.title).trim().slice(0, 200);
+    for (const k of ["short_description", "description", "brand", "product_type"]) {
+        if (body[k] !== undefined) out[k] = String(body[k]).slice(0, k === "description" ? 50000 : 1000);
+    }
+    if (body.category !== undefined) {
+        const cats = parseJson(body.category, []);
+        out.category = (Array.isArray(cats) ? cats : [cats]).filter((c) => mongoose.Types.ObjectId.isValid(c));
+    }
+    if (body.tags !== undefined) {
+        const tags = parseJson(body.tags, String(body.tags).split(","));
+        out.tags = (Array.isArray(tags) ? tags : []).map((t) => String(t).trim()).filter(Boolean).slice(0, 30);
+    }
+    if (body.specifications !== undefined) {
+        const specs = parseJson(body.specifications, []);
+        out.specifications = (Array.isArray(specs) ? specs : [])
+            .map((sp) => ({ label: String(sp?.label ?? "").trim().slice(0, 100), value: String(sp?.value ?? "").trim().slice(0, 500), group: sp?.group ? String(sp.group).trim().slice(0, 60) : null }))
+            .filter((sp) => sp.label && sp.value)
+            .slice(0, 100);
+    }
+    if (body.isActive !== undefined) out.isActive = body.isActive === true || body.isActive === "true";
+    if (body.variants !== undefined) {
+        const variants = parseJson(body.variants, null);
+        out.variants = Array.isArray(variants)
+            ? variants.map((v) => {
+                const clean = {};
+                for (const [k, val] of Object.entries(v || {})) {
+                    if (k.startsWith("$") || k.includes(".") || ["__v", "createdAt", "updatedAt"].includes(k)) continue;
+                    clean[k] = val;
+                }
+                if (clean._id && !mongoose.Types.ObjectId.isValid(clean._id)) delete clean._id;
+                if (clean.id) delete clean.id;
+                for (const n of ["price", "discountPrice", "stock"]) {
+                    if (clean[n] !== undefined && clean[n] !== "") clean[n] = Number(clean[n]);
+                    else delete clean[n];
+                }
+                return clean;
+            })
+            : variants;
+    }
+    return out;
+}
+function filesByVariant(files) {
+    const map = {};
+    for (const file of files || []) {
+        const match = file.fieldname.match(/^variantImages(\d+)$/);
+        if (match) (map[match[1]] = map[match[1]] || []).push(file.path);
+    }
+    return map;
+}
+
 // Create Product
 exports.createProduct = async (req, res) => {
     try {
         // Parse FormData fields manually if sent as stringified JSON
-        let productData = req.body;
-        if (typeof productData.variants === "string") {
-            productData.variants = JSON.parse(productData.variants);
-        }
-        if (typeof productData.category === "string") {
-            productData.category = JSON.parse(productData.category);
-        }
+        const productData = productFields(req.body);
         const errors = validateProduct(productData);
-        if (errors.length > 0) return res.json({ success: 0, message: "Invalid request", data: null, errors });
-        const filesByVariantIndex = {};
-        if (req.files) {
-            for (const file of req.files) {
-                const match = file.fieldname.match(/^variantImages(\d+)$/);
-                if (match) {
-                    const index = match[1];
-                    if (!filesByVariantIndex[index]) filesByVariantIndex[index] = [];
-                    filesByVariantIndex[index].push(file.path);
-                }
-            }
-        }
-        productData.variants = productData.variants.map((variant, idx) => {
-            const images = filesByVariantIndex[idx] || [];
-            return { ...variant, images };
-        });
-        const slug = await generateUniqueSlug(req.body.title);
-        const requestdata = { slug: slug, ...productData };
-        //return res.json({ success: 1, message: "Product request", data: requestdata });
-        const product = new Product(requestdata);
-        await product.save();
-        res.status(201).json({ data: product, success: 1, message: "Product created successfully" });
+        if (errors.length > 0) return res.status(400).json({ success: 0, message: errors[0].message, data: null, errors });
+        const uploads = filesByVariant(req.files);
+        productData.variants = productData.variants.map((variant, idx) => ({ ...variant, images: uploads[idx] || [] }));
+        const slug = await generateUniqueSlug(productData.title);
+        const product = await Product.create({ ...productData, slug });
+        return res.status(201).json({ data: product, success: 1, message: "Product created successfully" });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        console.error(err);
+        return res.status(500).json({ success: 0, message: "Internal server error", data: null });
     }
 };
 function safeJsonParse(str) {
@@ -110,17 +147,25 @@ exports.getProducts = async (req, res) => {
 
 
         // ----- DIRECT PRODUCT FILTERS -----
-        if (id) fdata["_id"] = id;
-        if (slug) fdata["slug"] = slug;
+        if (id) {
+            if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ success: 0, message: "Invalid id", data: [] });
+            fdata["_id"] = id;
+        }
+        if (slug) fdata["slug"] = String(slug);
 
         // 🔍 Keyword Search
-        if (keyword && keyword.trim() !== "") {
+        if (keyword && String(keyword).trim() !== "") {
+            const kw = escRe(String(keyword).trim());
             fdata["$or"] = [
-                { title: { $regex: keyword, $options: "i" } },
-                { slug: { $regex: keyword, $options: "i" } },
-                { description: { $regex: keyword, $options: "i" } }
+                { title: { $regex: kw, $options: "i" } },
+                { slug: { $regex: kw, $options: "i" } },
+                { brand: { $regex: kw, $options: "i" } },
+                { "variants.sku": { $regex: kw, $options: "i" } }
             ];
         }
+        if (req.query.status === "active") fdata["isActive"] = true;
+        if (req.query.status === "inactive") fdata["isActive"] = false;
+        if (req.query.category && mongoose.Types.ObjectId.isValid(req.query.category)) fdata["category"] = req.query.category;
 
         // ----- ALLOWED VARIANT KEYS -----
         const allowedKeys = await VariantKey.find({ form: "Variant" })
@@ -142,7 +187,6 @@ exports.getProducts = async (req, res) => {
                 });
             }
 
-            console.log("Parsed vfilters:", parsedFilters);
 
             Object.keys(parsedFilters).forEach((key) => {
                 if (!allowedKeySet.has(key)) return;
@@ -260,9 +304,11 @@ exports.getProducts = async (req, res) => {
 
 
         // ----- PAGINATION -----
+        const pageNo = Math.max(parseInt(page, 10) || 1, 1);
+        const limit = Math.min(Math.max(parseInt(perPage, 10) || 10, 1), 200);
         const totalDocs = await Product.countDocuments(fdata);
-        const totalPages = Math.ceil(totalDocs / perPage);
-        const skip = (page - 1) * perPage;
+        const totalPages = Math.max(Math.ceil(totalDocs / limit), 1);
+        const skip = (pageNo - 1) * limit;
 
 
         // ----- FETCH PRODUCTS -----
@@ -270,7 +316,7 @@ exports.getProducts = async (req, res) => {
             .populate("category")
             .sort({ createdAt: -1 })
             .skip(skip)
-            .limit(perPage)
+            .limit(limit)
             .lean();
 
 
@@ -298,21 +344,16 @@ exports.getProducts = async (req, res) => {
             message: "List of products",
             data: productsWithWishlist,
             pagination: {
-                page: Number(page),
-                perPage: Number(perPage),
+                page: pageNo,
+                perPage: limit,
                 totalDocs,
                 totalPages,
-            },
-            variantFilter,
-            fdata
+            }
         });
 
     } catch (err) {
         console.error("getProducts error:", err);
-        return res.status(500).json({
-            success: 0,
-            error: err.message
-        });
+        return res.status(500).json({ success: 0, message: "Internal server error", data: [] });
     }
 };
 
@@ -330,52 +371,30 @@ exports.getProductById = async (req, res) => {
 
 exports.updateProduct = async (req, res) => {
     try {
-        let updateData = req.body;
-
-        if (typeof updateData.variants === "string") {
-            updateData.variants = JSON.parse(updateData.variants);
-        }
-
-        if (typeof updateData.category === "string") {
-            updateData.category = JSON.parse(updateData.category);
-        }
-
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json({ success: 0, message: "Invalid id", data: null });
+        const updateData = productFields(req.body);
         const errors = validateProduct(updateData);
-        if (errors.length > 0) return res.status(400).json({ errors });
+        if (errors.length > 0) return res.status(400).json({ success: 0, message: errors[0].message, data: null, errors });
 
-        // Fetch the existing product
         const existingProduct = await Product.findById(req.params.id);
-        if (!existingProduct) return res.status(404).json({ message: "Product not found" });
+        if (!existingProduct) return res.status(404).json({ success: 0, message: "Product not found", data: null });
 
-        const filesByVariantIndex = {};
-        if (req.files) {
-            for (const file of req.files) {
-                const match = file.fieldname.match(/^variantImages(\d+)$/);
-                if (match) {
-                    const index = match[1];
-                    if (!filesByVariantIndex[index]) filesByVariantIndex[index] = [];
-                    filesByVariantIndex[index].push(file.path);
-                }
-            }
-        }
+        const uploads = filesByVariant(req.files);
         updateData.variants = updateData.variants.map((variant, idx) => {
-            const newImages = filesByVariantIndex[idx];
-            const existingVariant = existingProduct.variants[idx];
-            return {
-                ...variant,
-                images: newImages && newImages.length > 0
-                    ? newImages
-                    : existingVariant?.images || []
-            };
+            // keep the images the admin left on the variant (sent back as `images`), else the old ones, then add new uploads
+            const existing = (variant._id && existingProduct.variants.id(variant._id)) || existingProduct.variants[idx];
+            const kept = Array.isArray(variant.images) ? variant.images.filter((img) => (existing?.images || []).includes(img)) : (existing?.images || []);
+            return { ...variant, images: [...kept, ...(uploads[idx] || [])] };
         });
+        if (updateData.title && updateData.title !== existingProduct.title) {
+            updateData.slug = await generateUniqueSlug(updateData.title);
+        }
 
-        const updated = await Product.findByIdAndUpdate(req.params.id, updateData, { new: true });
-        if (!updated) return res.status(404).json({ message: "Product not found" });
-
-        res.status(200).json({ success: 1, data: updated, message: "updated successfully" });
-
+        const updated = await Product.findByIdAndUpdate(req.params.id, { $set: updateData }, { new: true });
+        return res.status(200).json({ success: 1, data: updated, message: "Product updated successfully" });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        console.error(err);
+        return res.status(500).json({ success: 0, message: "Internal server error", data: null });
     }
 };
 
@@ -383,11 +402,13 @@ exports.updateProduct = async (req, res) => {
 // Delete Product
 exports.deleteProduct = async (req, res) => {
     try {
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json({ success: 0, message: "Invalid id", data: null });
         const deleted = await Product.findByIdAndDelete(req.params.id);
-        if (!deleted) return res.status(404).json({ message: "Product not found" });
-        res.status(200).json({ message: "Product deleted successfully" });
+        if (!deleted) return res.status(404).json({ success: 0, message: "Product not found", data: null });
+        return res.status(200).json({ success: 1, message: "Product deleted successfully", data: null });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        console.error(err);
+        return res.status(500).json({ success: 0, message: "Internal server error", data: null });
     }
 };
 
@@ -412,7 +433,9 @@ exports.activeHandle = async (req, res) => {
             }
 
             return res.json({
+                success: 1,
                 message: `Variant ${isActive ? "activated" : "deactivated"} successfully`,
+                data: product,
                 product
             });
 
@@ -429,13 +452,15 @@ exports.activeHandle = async (req, res) => {
             }
 
             return res.json({
+                success: 1,
                 message: `Product ${isActive ? "activated" : "deactivated"} successfully`,
+                data: product,
                 product
             });
         }
 
     } catch (error) {
         console.error(error);
-        res.status(500).json({ message: "Server error", error });
+        res.status(500).json({ success: 0, message: "Server error", data: null });
     }
 };

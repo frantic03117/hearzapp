@@ -22,7 +22,17 @@ const variantSchema = new Schema({
     stock: { type: Number, default: 0 },
     isActive: { type: Boolean, default: true },
     images: [String]                           // array of image URLs for this variant
-}, { _id: true });
+}, {
+    _id: true,
+    // extra specification fields configured under Form keys (form "Variant") are stored as-is
+    strict: false
+});
+// Product-level specification table, e.g. { label: "Frequency range", value: "100 – 8000 Hz" }
+const specSchema = new Schema({
+    label: { type: String, trim: true },
+    value: { type: String, trim: true },
+    group: { type: String, trim: true, default: null }
+}, { _id: false });
 const schema = new Schema({
     slug: {
         type: String
@@ -46,6 +56,7 @@ const schema = new Schema({
         type: String
     },
     variants: [variantSchema],
+    specifications: [specSchema],
     brand: { type: String },
     tags: [String],
     isActive: { type: Boolean, default: true },
