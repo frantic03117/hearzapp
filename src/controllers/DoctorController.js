@@ -5,6 +5,9 @@ const Specialization = require("../models/Specialization");
 
 exports.handle_specility = async (req, res) => {
     const { doctor_id } = req.params;
+    if (!['Admin', 'Clinic'].includes(req.user.role) && req.user._id.toString() !== String(doctor_id)) {
+        return res.status(403).json({ success: 0, message: "Not allowed", data: [] });
+    }
     const isDoctorExists = await User.findOne({ role: 'Doctor', _id: doctor_id });
     if (!isDoctorExists) {
         return res.json({ success: 0, message: "Invalid therapiest", data: [] });
@@ -30,7 +33,9 @@ exports.get_specility = async (req, res) => {
     return res.json({ success: 1, message: "List of specilities", data: resps });
 }
 exports.getDoctorWithSpecialization = async (req, res) => {
-    const { is_verified, keyword, sortBy, order, url, id, clinic, category, clinic_slug, languages = [], specility = [], mode = [], page = 1, perPage = 10 } = req.query;
+    const { is_verified, keyword, sortBy, order, url, id, clinic, category, clinic_slug, languages = [], specility = [], mode = [] } = req.query;
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const perPage = Math.min(Math.max(parseInt(req.query.perPage, 10) || 10, 1), 100);
 
     try {
         const languagesArr = Array.isArray(languages) ? languages : languages.split(',').filter(Boolean);
@@ -61,6 +66,7 @@ exports.getDoctorWithSpecialization = async (req, res) => {
             }
         }
         if (id) {
+            if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ success: 0, message: "Invalid id", data: [] });
             fdata['_id'] = id
         }
         if (category) {
@@ -92,10 +98,11 @@ exports.getDoctorWithSpecialization = async (req, res) => {
 
         }
         if (keyword) {
+            const kw = String(keyword).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').slice(0, 100);
             fdata["$or"] = [
-                { name: { $regex: keyword, $options: "i" } },
-                { email: { $regex: keyword, $options: "i" } },
-                { mobile: { $regex: keyword, $options: "i" } },
+                { name: { $regex: kw, $options: "i" } },
+                { email: { $regex: kw, $options: "i" } },
+                { mobile: { $regex: kw, $options: "i" } },
             ];
         }
         if (modeArr.length) {
@@ -107,7 +114,8 @@ exports.getDoctorWithSpecialization = async (req, res) => {
                 fdata['_id'] = usr._id;
             }
         }
-        const sortField = sortBy && sortBy.trim() !== "" ? sortBy : "createdAt"; // default to "createdAt"
+        const SORTABLE = ["createdAt", "updatedAt", "name", "experience", "online_fee"];
+        const sortField = SORTABLE.includes(sortBy) ? sortBy : "createdAt"; // default to "createdAt"
         const sortOrder = order == "DESC" ? -1 : 1;
 
         const totalDocs = await User.countDocuments(fdata);
@@ -115,11 +123,16 @@ exports.getDoctorWithSpecialization = async (req, res) => {
         const skip = (page - 1) * perPage;
 
 
-        const doctors = await User.find(fdata).populate('category').populate('category_fee.category').populate('clinic').sort({ [sortField]: sortOrder }).skip(skip).limit(perPage);
+        const isStaff = req.user && ['Admin', 'SubAdmin', 'Clinic'].includes(req.user.role);
+        const hidden = isStaff ? '' : '-aadhaar_number -aadhaar_front -aadhaar_back -pan_number -pan_image -fcm_token';
+        const doctors = await User.find(fdata).select(hidden).populate('category').populate('category_fee.category')
+            .populate('clinic', 'name slug email mobile address profile_image coordinates city state pincode role')
+            .sort({ [sortField]: sortOrder }).skip(skip).limit(perPage);
         const pagination = { perPage, page, totalPages, totalDocs }
-        return res.json({ success: 1, message: "List of doctors", data: doctors, pagination, fdata, sortOrder })
+        return res.json({ success: 1, message: "List of doctors", data: doctors, pagination, sortOrder })
     } catch (error) {
         console.error("Error fetching doctor with specialization:", error);
+        return res.status(500).json({ success: 0, message: "Internal server error", data: [] });
     }
 }
 exports.handleDoctorVerify = async (req, res) => {
@@ -128,7 +141,10 @@ exports.handleDoctorVerify = async (req, res) => {
         if (!['Admin', 'Clinic'].includes(req.user.role)) {
             return res.status(403).json({ success: 0, message: "Invalid request" });
         }
-        const doctor = await User.findOne({ _id: id });
+        const dq = { _id: id, role: 'Doctor' };
+        if (req.user.role === 'Clinic') dq.clinic = req.user._id; // a clinic can only verify its own doctors
+        const doctor = await User.findOne(dq);
+        if (!doctor) return res.status(404).json({ success: 0, message: "Doctor not found" });
         const isverified = !doctor.is_verified;
         const upresp = await User.findOneAndUpdate({ _id: id }, { $set: { is_verified: isverified } }, { new: true });
         return res.json({ success: 1, message: "Updated successfully", data: upresp });

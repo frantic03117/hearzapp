@@ -19,6 +19,9 @@ exports.create_booking = async (req, res) => {
     if (!service) {
         return res.json({ success: 0, message: "Service is required", data: [] });
     }
+    if (![clinic_id, doctor_id, slot_id].every(v => mongoose.Types.ObjectId.isValid(v))) {
+        return res.status(400).json({ success: 0, message: "Invalid clinic, doctor or slot", data: [] });
+    }
 
     const slots = await Slot.findOne({ _id: slot_id, clinic: clinic_id, doctor: doctor_id, status: "available" })
         .lean();
@@ -129,22 +132,49 @@ exports.get_booking = async (req, res) => {
         // await Booking.deleteMany({});
         const userId = req.user._id;
         const role = req.user.role;
-        const { id, filters, date, page = 1, perPage = 10 } = req.query;
+        const { id, filters, date } = req.query;
+        const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+        const perPage = Math.min(Math.max(parseInt(req.query.perPage, 10) || 10, 1), 100);
         let fdata = {}
+        if (id) {
+            if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ success: 0, message: "Invalid id", data: [] });
+            fdata['_id'] = id;
+        }
+        if (date) {
+            fdata["booking_date"] = moment.tz(date, "Asia/Kolkata").startOf("day").utc().toDate();
+        }
+        if (filters) {
+            // SECURITY: only allow plain equality filters on known fields (no $where / operators)
+            let parsed = {};
+            try { parsed = JSON.parse(filters); } catch (_) { parsed = {}; }
+            const ALLOWED = ['status', 'payment_status', 'mode', 'user', 'doctor', 'clinic', 'service', 'manual_booking_id', 'bill_no'];
+            const esc = (x) => String(x).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').slice(0, 100);
+            for (const k of ALLOWED) {
+                const v = parsed?.[k];
+                if (v === undefined || v === null || v === '') continue;
+                if (typeof v !== 'object') fdata[k] = String(v);
+                // admin panel sends { $regex, $options } -> rebuild a safe, escaped, case-insensitive regex
+                else if (typeof v.$regex === 'string') fdata[k] = { $regex: esc(v.$regex), $options: 'i' };
+            }
+            for (const k of ['start_at', 'booking_date', 'createdAt']) {
+                const v = parsed?.[k];
+                if (v && typeof v === 'object') {
+                    const range = {};
+                    if (v.$gte && !isNaN(new Date(v.$gte))) range.$gte = new Date(v.$gte);
+                    if (v.$lte && !isNaN(new Date(v.$lte))) range.$lte = new Date(v.$lte);
+                    if (Object.keys(range).length) fdata[k] = range;
+                }
+            }
+        }
+        // Row-level access: these always win over any filter supplied by the client
         if (role == "User") {
             fdata['user'] = userId
         }
         if (role == "Clinic") {
             fdata['clinic'] = userId
         }
-        if (id) {
-            fdata['_id'] = id;
-        }
-        if (date) {
-            fdata["date"] = moment.tz(date, "Asia/Kolkata").startOf("day").utc().toDate();
-        }
-        if (filters) {
-            fdata = { ...fdata, ...JSON.parse(filters) };
+        if (role == "Doctor") {
+            fdata['doctor'] = userId
         }
         const totalDocs = await Booking.countDocuments(fdata);
         const totalPages = Math.ceil(totalDocs / perPage);
@@ -169,10 +199,10 @@ exports.get_booking = async (req, res) => {
             booking_date: moment.utc(booking.booking_date).tz("Asia/Kolkata").format("YYYY-MM-DD")
         }));
         const pagination = { perPage, page, totalPages, totalDocs };
-        return res.json({ success: 1, message: "List of bookings", data: bookings, pagination, fdata });
+        return res.json({ success: 1, message: "List of bookings", data: bookings, pagination });
     } catch (err) {
-        const stiackLink = err.stack?.split("\n")[1]?.trim();
-        return res.json({ success: 0, message: err.message, stackLine: stiackLink })
+        console.error(err);
+        return res.status(500).json({ success: 0, message: "Internal server error", data: [] })
     }
 }
 exports.cancel_booking = async (req, res) => {
@@ -210,8 +240,17 @@ exports.update_booking = async (req, res) => {
         const fdata = {
             _id: booking_id
         }
+        if (!mongoose.Types.ObjectId.isValid(booking_id)) {
+            return res.status(400).json({ success: 0, message: "Invalid booking id" });
+        }
         if (req.user.role == "User") {
             fdata['user'] = req.user._id
+        }
+        if (req.user.role == "Doctor") {
+            fdata['doctor'] = req.user._id
+        }
+        if (req.user.role == "Clinic") {
+            fdata['clinic'] = req.user._id
         }
         const findbooking = await Booking.findOne(fdata);
         if (!findbooking) {

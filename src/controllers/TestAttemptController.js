@@ -76,11 +76,12 @@ exports.getAttempts = async (req, res) => {
         if (id) filter._id = id;
         if (test_name) filter.test_name = test_name;
         if (question) filter.question = question;
-        if (user) filter.user = user;
+        if (user) filter.user = String(user);
+        if (req.user.role === "User") filter.user = req.user._id; // users only see their own attempts
 
         // Build sorting object
         let sort = {};
-        sort[sortBy] = sortOrder === "asc" ? 1 : -1;
+        sort[["createdAt", "updatedAt", "score"].includes(sortBy) ? sortBy : "createdAt"] = sortOrder === "asc" ? 1 : -1;
 
         // Pagination
         const skip = (parseInt(page) - 1) * parseInt(perPage);
@@ -90,7 +91,7 @@ exports.getAttempts = async (req, res) => {
         // await TestAttempt.deleteMany({})
         const attempts = await TestAttempt.find(filter)
             .populate("test_name")
-            .populate("user")
+            .populate("user", "name email mobile gender dob profile_image custom_request_id")
             .populate("question")
             .sort(sort)
             .skip(skip)

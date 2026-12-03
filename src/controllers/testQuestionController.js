@@ -162,8 +162,15 @@ exports.deleteTestQuestion = async (req, res) => {
 
 exports.user_sessions = async (req, res) => {
     try {
-        const userId = req.query.user_id;
-        const sessions = await UserTest.find({ user: userId });
+        let userId = req.query.user_id ? String(req.query.user_id) : null;
+        if (req.user.role === "User") userId = req.user._id; // users only see their own sessions
+        if (req.user.role === "Doctor") {
+            const Booking = require("../models/Booking");
+            const isMyPatient = userId && await Booking.exists({ doctor: req.user._id, user: userId });
+            if (!isMyPatient) return res.status(403).json({ success: 0, message: "Not your patient", data: [] });
+        }
+        if (!userId) return res.status(400).json({ success: 0, message: "user_id is required", data: [] });
+        const sessions = await UserTest.find({ user: userId }).sort({ createdAt: -1 });
         return res.status(200).json({
             success: 1,
             message: "List of user test sessions",

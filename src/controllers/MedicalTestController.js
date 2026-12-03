@@ -102,9 +102,9 @@ exports.medicaltests = async (req, res) => {
             user,
             status,
             for_self,
-            page = 1,
-            limit = 10
         } = req.query;
+        const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+        const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 100);
 
         // Filter by id
         if (id) {
@@ -123,6 +123,17 @@ exports.medicaltests = async (req, res) => {
         // If logged-in user is "User" role, restrict to their own data
         if (req.user && req.user.role === "User") {
             fdata['user'] = req.user._id;
+        }
+        // A doctor only sees tests of patients who booked with him
+        if (req.user && req.user.role === "Doctor") {
+            const Booking = require("../models/Booking");
+            const myPatients = await Booking.distinct("user", { doctor: req.user._id });
+            const allowed = myPatients.map(String);
+            if (user && !allowed.includes(String(user))) {
+                fdata['user'] = null;
+            } else if (!user) {
+                fdata['user'] = { $in: myPatients };
+            }
         }
 
         // Filter by status
@@ -168,7 +179,6 @@ exports.medicaltests = async (req, res) => {
             success: 1,
             message: "Medical Tests",
             data: resp,
-            fdata,
             pagination: {
                 total,
                 page: parseInt(page),
@@ -180,7 +190,6 @@ exports.medicaltests = async (req, res) => {
         return res.status(500).json({
             success: 0,
             message: "Server error",
-            error: err.message,
         });
     }
 };

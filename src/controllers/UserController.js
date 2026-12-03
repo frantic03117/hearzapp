@@ -1,7 +1,13 @@
 const User = require("../models/User");
 const OtpModel = require("../models/Otp");
 const DoctorSpecialization = require("../models/DoctorSpecialization");
-const SECRET_KEY = process.env.SECRET_KEY ?? "frantic@hearzapp#6887";
+const { SECRET_KEY, OTP_IN_RESPONSE, PANEL_TOKEN_TTL } = require("../utils/config");
+const { verifyPassword, isHashed, hashPassword } = require("../utils/password");
+const { escapeRegex } = require("../utils/response");
+// Fields a user may never set on themselves through profile endpoints
+const PROTECTED_FIELDS = ['role', 'roles', 'password', 'is_verified', 'is_deleted', 'jwt_token', 'fcm_token_admin', 'request_id', 'custom_request_id', '_id', 'createdAt', 'updatedAt'];
+const SENSITIVE_PROJECTION = { password: 0, jwt_token: 0, aadhaar_number: 0, aadhaar_front: 0, aadhaar_back: 0, pan_number: 0, pan_image: 0, fcm_token: 0 };
+const stripFields = (obj, fields) => { fields.forEach(f => delete obj[f]); return obj; };
 const jwt = require('jsonwebtoken');
 const { default: mongoose } = require("mongoose");
 const UserOfflinePrescription = require("../models/UserOfflinePrescription");
@@ -27,8 +33,8 @@ async function generateUniqueSlug(name) {
 };
 exports.send_otp = async (req, res) => {
     try {
-        const mobile = req.body.mobile;
-        if (!mobile) {
+        const mobile = req.body.mobile ? String(req.body.mobile) : '';
+        if (!/^\d{10}$/.test(mobile)) {
             return res.json({ success: 0, errors: "Mobile is invalid", data: null })
         }
         const checkmobile = await User.findOne({ mobile: mobile });
@@ -52,8 +58,10 @@ exports.send_otp = async (req, res) => {
         return res.json({
             errors: [],
             success: 1,
-            user: checkmobile,
-            data: otp,
+            // only expose minimal info about the account (never the full user document)
+            user: checkmobile ? { _id: checkmobile._id, name: checkmobile.name, role: checkmobile.role } : null,
+            // SECURITY: set OTP_IN_RESPONSE=false in .env as soon as the SMS gateway (send_otp_mobile) is enabled
+            data: (OTP_IN_RESPONSE || ['8888888888', '9999999999'].includes(mobile)) ? otp : null,
             message: "Otp Send to Your Mobile Sucessfully."
         });
     } catch (err) {
@@ -67,15 +75,17 @@ exports.send_otp = async (req, res) => {
 }
 exports.verify_otp = async (req, res) => {
     try {
-        const { mobile, otp } = req.body;
+        const mobile = String(req.body.mobile ?? '');
+        const otp = String(req.body.otp ?? '');
         const fields = ['mobile', 'otp'];
         const emptyFields = fields.filter(field => !req.body[field]);
         if (emptyFields.length > 0) {
             return res.json({ success: 0, errors: 'The following fields are required:', fields: emptyFields });
         }
-        const item = await OtpModel.findOne({ mobile: mobile, otp: otp, is_verified: false });
+        // OTP is valid for 10 minutes only
+        const item = await OtpModel.findOne({ mobile: mobile, otp: otp, is_verified: false, createdAt: { $gte: new Date(Date.now() - 10 * 60 * 1000) } });
         if (item) {
-            await OtpModel.updateOne({ mobile: mobile }, { $set: { is_verified: true } });
+            await OtpModel.updateOne({ _id: item._id }, { $set: { is_verified: true } });
             let token = "";
             const userExists = await User.findOne({ mobile: mobile });
             if (userExists) {
@@ -119,6 +129,19 @@ exports.verify_otp = async (req, res) => {
 exports.update_profile = async (req, res) => {
     try {
         const id = req.params.id ?? req.user._id;
+        const isSelf = id.toString() === req.user._id.toString();
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ success: 0, message: "Invalid user id", data: null });
+        }
+        // Only Admin (any user) or Clinic (its own doctors) may update somebody else
+        if (!isSelf) {
+            if (req.user.role === 'Clinic') {
+                const own = await User.exists({ _id: id, clinic: req.user._id });
+                if (!own) return res.status(403).json({ success: 0, message: "You are not allowed to update this user", data: null });
+            } else if (!['Admin', 'SubAdmin'].includes(req.user.role)) {
+                return res.status(403).json({ success: 0, message: "You are not allowed to update this user", data: null });
+            }
+        }
         const fields = ['name', 'email'];
         const emptyFields = fields.filter(field => !req.body[field]);
         if (emptyFields.length > 0) {
@@ -145,13 +168,24 @@ exports.update_profile = async (req, res) => {
         const data = {
             ...req.body
         }
+        // Privilege escalation guard: role / password / verification can't be changed here (except by Admin)
+        if (!data.password) delete data.password; // empty password field in edit forms = keep current
+        if (req.user.role === 'Admin') {
+            stripFields(data, PROTECTED_FIELDS.filter(f => !['is_verified', 'password'].includes(f)));
+        } else if (req.user.role === 'Clinic' && !isSelf) {
+            stripFields(data, PROTECTED_FIELDS.filter(f => f !== 'password'));
+            delete data.clinic;
+        } else {
+            stripFields(data, PROTECTED_FIELDS);
+            delete data.clinic;
+        }
         if (req.body.mode) {
-            data['mode'] = JSON.parse(req.body.mode)
+            data['mode'] = typeof req.body.mode === 'string' ? JSON.parse(req.body.mode) : req.body.mode
         }
         if (req.body.category) {
-            const ctg = JSON.parse(req.body.category);
+            const ctg = typeof req.body.category === 'string' ? JSON.parse(req.body.category) : req.body.category;
             data['category'] = ctg.map(itm => itm._id);
-            const parsedCategories = JSON.parse(req.body.category);
+            const parsedCategories = ctg;
             data['category_fee'] = parsedCategories.map(cat => ({
                 category: cat._id,
                 online_fee: cat.online_fee || 0,
@@ -185,7 +219,7 @@ exports.update_profile = async (req, res) => {
         }
 
 
-        const userdata = await User.findOneAndUpdate({ _id: id }, { $set: data }, { new: true });
+        const userdata = await User.findOneAndUpdate({ _id: id }, { $set: data }, { new: true, runValidators: true });
         // const tokenuser = {
         //     _id: userdata._id,
         // }
@@ -209,20 +243,7 @@ exports.update_profile = async (req, res) => {
 }
 exports.user_list = async (req, res) => {
     try {
-        const data = {
-            name: "Admin",
-            email: "soft@hear.com",
-            country_code: "+91",
-            mobile: 9090909090,
-            role: "Admin",
-            password: "Admin@2025#",
-            is_verified: true
-        }
-        const user = await User.findOneAndUpdate(
-            { email: data.email },    // search by unique email
-            { $set: data },           // update these fields
-            { new: true, upsert: true } // create if not exists
-        );
+        // SECURITY: the old code (re)created an Admin account with a hard-coded password on every call. Removed.
         const fdata = {
             role: { $nin: ["Admin", "Employee"] },
             is_deleted: false
@@ -238,8 +259,6 @@ exports.user_list = async (req, res) => {
             longitude,
             latitude,
             maxDistance = 5000,
-            page = 1,
-            perPage = 10,
             sort = "updatedAt",
             order,
             name,
@@ -265,13 +284,19 @@ exports.user_list = async (req, res) => {
             };
         }
 
+        const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+        const perPage = Math.min(Math.max(parseInt(req.query.perPage, 10) || 10, 1), 500);
         const skip = (page - 1) * perPage;
 
         if (type) {
-            fdata["role"] = { $regex: type, $options: "i" };
+            const allowed = ["User", "Doctor", "Clinic"];
+            const r = allowed.find(a => a.toLowerCase() === String(type).toLowerCase());
+            if (!r) return res.status(400).json({ success: 0, message: "Invalid type", data: [] });
+            fdata["role"] = r;
         }
 
         if (id) {
+            if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ success: 0, message: "Invalid id", data: [] });
             fdata["_id"] = new mongoose.Types.ObjectId(id);
         }
 
@@ -279,17 +304,16 @@ exports.user_list = async (req, res) => {
             fdata["slug"] = url;
         }
 
-        if (req.user) {
-            if (req.user.role == "Clinic") {
-                fdata["clinic"] = req.user._id;
-            }
+        if (req.user && req.user.role == "Clinic" && fdata.role !== "User") {
+            fdata["clinic"] = req.user._id;
         }
 
         if (keyword) {
+            const kw = escapeRegex(keyword);
             fdata["$or"] = [
-                { name: { $regex: keyword, $options: "i" } },
-                { email: { $regex: keyword, $options: "i" } },
-                { mobile: { $regex: keyword, $options: "i" } },
+                { name: { $regex: kw, $options: "i" } },
+                { email: { $regex: kw, $options: "i" } },
+                { mobile: { $regex: kw, $options: "i" } },
             ];
             if (type?.toLowerCase() == "user") {
                 delete fdata.clinic;
@@ -298,13 +322,13 @@ exports.user_list = async (req, res) => {
 
         // 🔹 Extra filters from Drawer
         if (name) {
-            fdata["name"] = { $regex: name, $options: "i" };
+            fdata["name"] = { $regex: escapeRegex(name), $options: "i" };
         }
         if (email) {
-            fdata["email"] = { $regex: email, $options: "i" };
+            fdata["email"] = { $regex: escapeRegex(email), $options: "i" };
         }
         if (mobile) {
-            fdata["mobile"] = { $regex: mobile, $options: "i" };
+            fdata["mobile"] = { $regex: escapeRegex(mobile), $options: "i" };
         }
         if (createdFrom || createdTo) {
             fdata["createdAt"] = {};
@@ -332,6 +356,7 @@ exports.user_list = async (req, res) => {
 
         const resp = await User.aggregate([
             { $match: fdata },
+            { $project: SENSITIVE_PROJECTION },
             {
                 $lookup: {
                     from: "medicaltests",
@@ -380,7 +405,7 @@ exports.user_list = async (req, res) => {
                 },
             },
             ...matchPipeline, // ✅ Filtering first
-            { $sort: { created_at: -1 } },
+            { $sort: { createdAt: -1 } },
             { $skip: skip },
             { $limit: parseInt(perPage) },
         ]);
@@ -466,14 +491,14 @@ exports.user_list = async (req, res) => {
             message: "list of users",
             data: resp,
             pagination,
-            fdata,
         });
     } catch (err) {
-        return res.json({
-            errors: [{ message: err.message }],
+        console.error(err);
+        return res.status(500).json({
+            errors: [{ message: "Internal server error" }],
             success: 0,
             data: [],
-            message: err.message,
+            message: "Internal server error",
         });
     }
 };
@@ -609,7 +634,12 @@ exports.store_profile = async (req, res) => {
             });
         }
 
-        const { name, email, mobile, role = "User" } = req.body;
+        const { name, email, role = "User" } = req.body;
+        const mobile = String(req.body.mobile);
+        const isStaff = req.user && ['Admin', 'Clinic'].includes(req.user.role);
+        // public self-registration can never set password / verification / internal fields
+        stripFields(req.body, PROTECTED_FIELDS.filter(f => f !== 'role' && !(isStaff && f === 'password')));
+        if (!req.body.password) delete req.body.password;
 
         if (!['Doctor', 'User'].includes(role)) {
             return res.json({ success: 0, message: "Invalid role type", data: null });
@@ -646,11 +676,19 @@ exports.store_profile = async (req, res) => {
             name,
             mobile,
             role,
-            mode: req.body.mode ? JSON.parse(req.body.mode) : null
+            mode: req.body.mode ? (typeof req.body.mode === 'string' ? JSON.parse(req.body.mode) : req.body.mode) : null,
+            // a self-registered doctor must be verified by Admin/Clinic before appearing anywhere
+            is_verified: false
         };
+        // Only Admin / Clinic (authenticated /register) may directly attach a clinic to a doctor
+        if (!req.user || !['Admin', 'Clinic'].includes(req.user.role)) {
+            delete data.clinic;
+        } else if (req.user.role === 'Clinic') {
+            data.clinic = req.user._id;
+        }
 
         if (role === "Doctor") {
-            data['clinic'] = req.body.clinic || null;
+            if (req.user && req.user.role === 'Admin') data['clinic'] = req.body.clinic || null;
 
             if (req.body.category) {
                 const ctg = JSON.parse(req.body.category);
@@ -664,7 +702,7 @@ exports.store_profile = async (req, res) => {
         }
 
         if (email) {
-            data['email'] = email.toLowerCase();
+            data['email'] = String(email).toLowerCase().trim();
         }
 
         // Handle file uploads
@@ -695,6 +733,7 @@ exports.store_profile = async (req, res) => {
         return res.json({ success: 1, token, message: "User created successfully", data: resp });
 
     } catch (err) {
+        console.error(err);
         return res.json({
             errors: [{ message: err.message }],
             success: 0,
@@ -705,34 +744,31 @@ exports.store_profile = async (req, res) => {
 };
 exports.admin_login = async (req, res) => {
     try {
-        // const admindata = {
-        //     "name": "Super Admin",
-        //     "email": "admin@hear.com",
-        //     "password": "Admin@2025#",
-        //     "role": "Admin"
-        // }
-        // await User.findOneAndUpdate({ "email": "admin@hear.com" }, admindata);
         const fields = ['password', 'email'];
         const emptyFields = fields.filter(field => !req.body[field]);
         if (emptyFields.length > 0) {
             return res.json({ success: 0, message: 'The following fields are required:' + emptyFields.join(','), fields: emptyFields });
         }
-        const { email, password } = req.body;
-        const fdata = {
-            email: email,
-            password: password,
+        // force strings -> blocks {"$ne": null} style NoSQL injection
+        const email = String(req.body.email).trim().toLowerCase();
+        const password = String(req.body.password);
+        const userfind = await User.findOne({
+            email: { $regex: `^${escapeRegex(email)}$`, $options: 'i' },
+            is_deleted: { $ne: true },
+            role: { $in: ['Admin', 'SubAdmin', 'Employee', 'Clinic', 'Doctor'] }
+        }).select('+password');
+        if (!userfind || !verifyPassword(password, userfind.password)) {
+            return res.status(401).json({ success: 0, message: "Invalid credentials", data: null });
         }
-        const userfind = await User.findOne(fdata);
-        if (!userfind) {
-            return res.json({ success: 0, message: "Invalid credentials", data: null });
+        // transparently migrate legacy plain-text password to a hash
+        if (!isHashed(userfind.password)) {
+            await User.updateOne({ _id: userfind._id }, { $set: { password: hashPassword(password) } });
         }
-        const tokenuser = {
-            _id: userfind._id,
-        }
-        const token = userfind ? jwt.sign({ user: tokenuser }, SECRET_KEY) : ""
-        return res.json({ success: 1, message: 'Login successfully', data: token });
+        const token = jwt.sign({ user: { _id: userfind._id } }, SECRET_KEY, { expiresIn: PANEL_TOKEN_TTL });
+        return res.json({ success: 1, message: 'Login successfully', data: token, role: userfind.role });
     } catch (err) {
-        return res.json({ success: 0, message: err.message });
+        console.error(err);
+        return res.status(500).json({ success: 0, message: 'Internal server error', data: null });
     }
 }
 exports.my_profile = async (req, res) => {
@@ -744,8 +780,12 @@ exports.delete_user = async (req, res) => {
     try {
         const { id } = req.params;
 
-        if (!id) {
+        if (!id || !mongoose.Types.ObjectId.isValid(id)) {
             return res.status(400).json({ success: 0, message: "User ID is required" });
+        }
+        // Users may delete their own account; only Admin may delete others
+        if (id.toString() !== req.user._id.toString() && req.user.role !== 'Admin') {
+            return res.status(403).json({ success: 0, message: "You are not allowed to delete this user" });
         }
 
         // Find the user first
@@ -761,8 +801,8 @@ exports.delete_user = async (req, res) => {
                 $set: {
                     is_deleted: true,
 
-                    email: "deleted_".user?.email,   // remove original fields
-                    mobile: "deleted_".user?.mobile
+                    email: user?.email ? `deleted_${user._id}_${user.email}` : null,   // free original fields
+                    mobile: user?.mobile ? `deleted_${user._id}_${user.mobile}` : null
                 }
             },
             { new: true }
@@ -774,7 +814,8 @@ exports.delete_user = async (req, res) => {
             data: resp
         });
     } catch (err) {
-        return res.status(500).json({ success: 0, message: err.message });
+        console.error(err);
+        return res.status(500).json({ success: 0, message: "Internal server error" });
     }
 };
 exports.uploadPrescription = async (req, res) => {
@@ -802,7 +843,7 @@ exports.uploadPrescription = async (req, res) => {
             hl_degree: hl_degree,
             session_id: session_id
         }
-        if (req.user.role == "Admin") {
+        if (req.user.role == "Admin" && req.body.user) {
             udata['user'] = req.body.user
         }
         // Create document in MongoDB

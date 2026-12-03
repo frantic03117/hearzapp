@@ -1,4 +1,5 @@
 const { Schema, model } = require("mongoose");
+const { hashPassword, isHashed } = require("../utils/password");
 
 const schema = new Schema({
     request_id: {
@@ -95,7 +96,7 @@ const schema = new Schema({
     password: {
         type: String,
         default: null,
-        // select: false
+        select: false
     },
     clinic: {
         type: Schema.Types.ObjectId,
@@ -181,7 +182,8 @@ const schema = new Schema({
         default: false
     },
     jwt_token: {
-        type: String
+        type: String,
+        select: false
     },
     is_verified: {
         type: Boolean,
@@ -189,4 +191,33 @@ const schema = new Schema({
     }
 
 }, { timestamps: true });
+
+// Always store passwords hashed (also upgrades legacy plain-text passwords when they are re-saved)
+schema.pre('save', function (next) {
+    if (this.isModified('password') && this.password && !isHashed(this.password)) {
+        this.password = hashPassword(this.password);
+    }
+    next();
+});
+function hashInUpdate(next) {
+    const update = this.getUpdate() || {};
+    const target = update.$set || update;
+    if (target.password && !isHashed(target.password)) {
+        target.password = hashPassword(target.password);
+    }
+    next();
+}
+schema.pre('findOneAndUpdate', hashInUpdate);
+schema.pre('updateOne', hashInUpdate);
+schema.pre('updateMany', hashInUpdate);
+
+// Never serialise secrets in any API response
+schema.set('toJSON', {
+    transform: (doc, ret) => {
+        delete ret.password;
+        delete ret.jwt_token;
+        return ret;
+    }
+});
+
 module.exports = new model('User', schema);

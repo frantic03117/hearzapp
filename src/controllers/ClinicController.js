@@ -1,6 +1,7 @@
 const Setting = require("../models/Setting");
 const User = require("../models/User");
-const SECRET_KEY = process.env.SECRET_KEY ?? "frantic@hearzapp#6887";
+const { SECRET_KEY } = require("../utils/config");
+const { verifyPassword, isHashed, hashPassword } = require("../utils/password");
 const jwt = require('jsonwebtoken');
 
 async function generateUniqueSlug(name) {
@@ -246,23 +247,20 @@ exports.clinic_login = async (req, res) => {
         if (emptyFields.length > 0) {
             return res.json({ success: 0, message: 'The following fields are required:' + emptyFields.join(','), fields: emptyFields });
         }
-        const { email, password } = req.body;
-        const fdata = {
-            email: email,
-            password: password,
-            role: "Clinic"
+        const email = String(req.body.email).trim();
+        const password = String(req.body.password);
+        const userfind = await User.findOne({ email, role: "Clinic", is_deleted: { $ne: true } }).select('+password');
+        if (!userfind || !verifyPassword(password, userfind.password)) {
+            return res.status(401).json({ success: 0, message: "Invalid credentials", data: null });
         }
-        const userfind = await User.findOne(fdata);
-        if (!userfind) {
-            return res.json({ success: 0, message: "Invalid credentials", data: null });
+        if (!isHashed(userfind.password)) {
+            await User.updateOne({ _id: userfind._id }, { $set: { password: hashPassword(password) } });
         }
-        const tokenuser = {
-            _id: userfind._id,
-        }
-        const token = userfind ? jwt.sign({ user: tokenuser }, SECRET_KEY, { expiresIn: "30 days" }) : ""
+        const token = jwt.sign({ user: { _id: userfind._id } }, SECRET_KEY, { expiresIn: "30 days" });
         return res.json({ success: 1, message: 'Login successfully', data: token });
     } catch (err) {
-        return res.json({ success: 0, message: err.message });
+        console.error(err);
+        return res.status(500).json({ success: 0, message: 'Internal server error' });
     }
 }
 exports.clinic_verified = async (req, res) => {

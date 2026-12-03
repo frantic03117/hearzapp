@@ -4,7 +4,9 @@
   "description": "",
   "main": "hearzapp.js",
   "scripts": {
-    "start": "nodemon hearzapp.js"
+    "start": "nodemon hearzapp.js",
+    "create-admin": "node scripts/create-admin.js",
+    "restore-admins": "node scripts/restore-admins.js"
   },
   "author": "",
   "license": "ISC",

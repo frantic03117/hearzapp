@@ -1,3 +1,6 @@
+require('dotenv').config();
+process.env.TZ = "Asia/Kolkata";
+require('./src/utils/asyncErrors'); // async controller errors -> error handler
 const express = require('express')
 const app = express();
 const swaggerUi = require("swagger-ui-express");
@@ -5,40 +8,83 @@ const swaggerDocument = require("./swagger-output.json");
 const mongoose = require('mongoose');
 const path = require('path');
 const https = require('https');
+const http = require('http');
 const fs = require('fs');
 const cors = require('cors');
-require('dotenv').config();
-const options = {
-    key: fs.readFileSync('/etc/letsencrypt/live/packarts.in/privkey.pem', 'utf-8'),
-    cert: fs.readFileSync('/etc/letsencrypt/live/packarts.in/fullchain.pem', 'utf-8'),
-};
-// const options = {
-//     key: fs.readFileSync('./ssl/private.pem', 'utf-8'),
-//     cert: fs.readFileSync('./ssl/certificate.pem', 'utf-8'),
-// };
-// ssl
-const server = https.createServer(options, app);
-process.env.TZ = "Asia/Kolkata";
-const mongourl = "mongodb+srv://franticnoida2016:franticnoida2016@cluster0.9n1kpyn.mongodb.net/softhear";
-mongoose.connect(mongourl);
+const config = require('./src/utils/config');
+const { Auth, allowRoles } = require('./src/middleware/Auth');
+const { securityHeaders, mongoSanitize, errorHandler } = require('./src/middleware/Security');
+// ---------- Database (credentials now live in .env -> MONGO_URL)
+if (!config.MONGO_URL) {
+    throw new Error('MONGO_URL is missing in .env');
+}
+mongoose.set('strictQuery', true);
+mongoose.connect(config.MONGO_URL);
 const database = mongoose.connection;
 database.on('error', (error) => {
-    console.log('MongoDB connection error:', error);
+    console.log('MongoDB connection error:', error.message);
 });
 database.once('connected', () => {
     console.log('Database connected');
 });
-// Swagger Configuration
+// ---------- Server (HTTPS when certificates are configured)
+let server;
+if (config.USE_HTTPS) {
+    const options = {
+        key: fs.readFileSync(config.SSL_KEY_PATH, 'utf-8'),
+        cert: fs.readFileSync(config.SSL_CERT_PATH, 'utf-8'),
+    };
+    server = https.createServer(options, app);
+} else {
+    server = http.createServer(app);
+}
 
-app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerDocument));
-process.env.TZ = "Asia/Kolkata";
-const port = 6887;
+// ---------- Security middleware
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(securityHeaders);
+app.use(cors({
+    origin: (origin, cb) => {
+        // mobile apps / server-to-server calls send no Origin header
+        if (!origin || config.CORS_ORIGINS.length === 0 || config.CORS_ORIGINS.includes(origin)) return cb(null, true);
+        return cb(null, false);
+    },
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+    maxAge: 600,
+}));
+if (config.CORS_ORIGINS.length === 0) {
+    console.warn('[security] CORS_ORIGINS not set in .env - every browser origin is allowed.');
+}
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ extended: true, limit: '1mb' }));
+app.use(mongoSanitize);
+
+// Swagger only outside production (or when explicitly enabled)
+if (process.env.NODE_ENV !== 'production' || process.env.ENABLE_SWAGGER === 'true') {
+    app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerDocument));
+}
 
 app.use(express.static(path.join(__dirname, 'public')));
-app.use(cors());
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-app.use('/uploads', express.static('uploads'));
+// Uploaded files: never executed / rendered as active content
+app.use('/uploads', express.static('uploads', {
+    dotfiles: 'deny',
+    index: false,
+    setHeaders: (res) => {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox");
+    },
+}));
+
+// Content-management resources: reading is public, every write needs an Admin/SubAdmin/Employee token
+const STAFF = ['Admin', 'SubAdmin', 'Employee'];
+const adminWrite = (req, res, next) => {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
+    return Auth(req, res, () => allowRoles(...STAFF)(req, res, next));
+};
+// suggestion attempts are made by app users
+const adminWriteExceptAttempts = (req, res, next) => (req.path.startsWith('/attempt') ? next() : adminWrite(req, res, next));
+
 const userroutes = require('./src/routes/UserRoutes');
 const doctorroutes = require('./src/routes/DoctorRoutes');
 const specializationroutes = require('./src/routes/SpecializationRoutes');
@@ -67,38 +113,45 @@ const vroutes = require('./src/routes/VoucherRoutes');
 const testAttempt = require('./src/routes/TestAttemptRoute');
 const suggestRoute = require('./src/routes/SuggestionQuestionRoute');
 const queryRoute = require('./src/routes/queryRoute');
+const doctorPanelRoutes = require('./src/routes/DoctorPanelRoutes');
+
 app.use('/api/v1/user', userroutes);
 app.use('/api/v1/doctor', doctorroutes);
 app.use('/api/v1/admin', adminroutes);
-app.use('/api/v1/specialization', specializationroutes);
-app.use('/api/v1/blog', blogroutes);
-app.use('/api/v1/video', videoRoutes);
+app.use('/api/v1/specialization', adminWrite, specializationroutes);
+app.use('/api/v1/blog', adminWrite, blogroutes);
+app.use('/api/v1/video', adminWrite, videoRoutes);
 app.use('/api/v1/prescription', prescription);
 app.use('/api/v1/booking', bookingRoutes);
 app.use('/api/v1/slot', slotroutes);
-app.use('/api/v1/faq', faqroutes);
+app.use('/api/v1/faq', adminWrite, faqroutes);
 app.use('/api/v1/agora', agoraRoutes);
-app.use('/api/v1/category', categoryRoutes);
-app.use('/api/v1/product', productroutes);
+app.use('/api/v1/category', adminWrite, categoryRoutes);
+app.use('/api/v1/product', adminWrite, productroutes);
 app.use('/api/v1/cart', cartRoutes);
-app.use('/api/v1/promo', promoRoutes);
-app.use('/api/v1/policy', policyRoutes);
+app.use('/api/v1/promo', adminWrite, promoRoutes);
+app.use('/api/v1/policy', adminWrite, policyRoutes);
 app.use('/api/v1/clinic', clinicroutes);
 app.use('/api/v1/order', orderroutes);
-app.use('/api/v1/banner', bannerroutes);
-app.use('/api/v1/setting', settingroutes);
+app.use('/api/v1/banner', adminWrite, bannerroutes);
+app.use('/api/v1/setting', adminWrite, settingroutes);
 app.use('/api/v1/test-question', tqroutes);
-app.use('/api/v1/service-page', servicePagerouter);
+app.use('/api/v1/service-page', adminWrite, servicePagerouter);
 app.use('/api/v1/ear-test', medicalRoute);
-app.use('/api/v1/form-keys', vkeyroute);
+app.use('/api/v1/form-keys', adminWrite, vkeyroute);
 app.use('/api/v1/voucher', vroutes);
 app.use('/api/v1/test-attempt', testAttempt);
-app.use('/api/v1/suggestion', suggestRoute);
+app.use('/api/v1/suggestion', adminWriteExceptAttempts, suggestRoute);
 app.use('/api/v1/query', queryRoute);
-
+app.use('/api/v1/doctor-panel', doctorPanelRoutes);
 
 app.get('/', (req, res) => res.send('Soft hear  Started'))
-// app.listen(port, () => console.log(`Rephrase app listening on port ${port}! http://localhost:7887/`))
-server.listen(port, () => {
-    console.log(`Server running at https://localhost:${port}`);
+
+app.use((req, res) => res.status(404).json({ success: 0, message: 'Route not found', data: null }));
+app.use(errorHandler);
+
+process.on('unhandledRejection', (err) => console.error('UnhandledRejection:', err));
+
+server.listen(config.PORT, () => {
+    console.log(`Server running at ${config.USE_HTTPS ? 'https' : 'http'}://localhost:${config.PORT}`);
 });

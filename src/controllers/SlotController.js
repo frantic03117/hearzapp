@@ -6,7 +6,7 @@ const Booking = require("../models/Booking");
 
 exports.create_slot_old = async (req, res) => {
     try {
-        const finduser = await User.findOne({ _id: req.user._id });
+        const finduser = req.user; // already loaded by Auth (User or Admin account)
         if (!["Clinic", "Doctor", "Admin"].includes(finduser.role)) {
             return res
                 .status(403)
@@ -151,7 +151,7 @@ exports.create_slot_old = async (req, res) => {
 };
 exports.create_slot = async (req, res) => {
     try {
-        const finduser = await User.findOne({ _id: req.user._id });
+        const finduser = req.user; // already loaded by Auth (User or Admin account)
         if (!["Clinic", "Doctor", "Admin"].includes(finduser.role)) {
             return res
                 .status(403)
@@ -168,6 +168,24 @@ exports.create_slot = async (req, res) => {
         // ✅ For Clinic users, override clinic_id
         if (finduser.role === "Clinic") {
             clinic_id = finduser._id;
+        }
+        // SECURITY: bulk modes wipe & regenerate other doctors' slots -> restrict who can use them
+        if (applyAllClinicAllDoctors && finduser.role !== "Admin") {
+            return res.status(403).json({ success: 0, message: "Only admin can apply slots to all clinics" });
+        }
+        if (applyAllDoctors && !["Admin", "Clinic"].includes(finduser.role)) {
+            return res.status(403).json({ success: 0, message: "Only admin or clinic can apply slots to all doctors" });
+        }
+        if (finduser.role === "Doctor") {
+            applyAllDoctors = false;
+            applyAllClinicAllDoctors = false;
+            if (!finduser.clinic) {
+                return res.json({ success: 0, message: "Your profile is not linked to a clinic yet. Please contact the clinic/admin." });
+            }
+        }
+        const durationCheck = parseInt(duration, 10), gapCheck = parseInt(gap, 10);
+        if (!(durationCheck >= 5 && durationCheck <= 240) || !(gapCheck >= 0 && gapCheck <= 240)) {
+            return res.json({ success: 0, message: "Duration must be 5-240 minutes and gap 0-240 minutes" });
         }
 
         // ✅ Validate required fields
@@ -335,7 +353,11 @@ exports.get_slot = async (req, res) => {
             }
         }
         if (doctor) {
-            fdata['doctor'] = doctor;
+            fdata['doctor'] = String(doctor);
+        }
+        // a doctor only ever sees his own calendar
+        if (req.user && req.user.role == "Doctor") {
+            fdata['doctor'] = req.user._id;
         }
 
         const weekdays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -343,8 +365,8 @@ exports.get_slot = async (req, res) => {
         //     fdata["date"] = moment.tz(date, "Asia/Kolkata").startOf("day").utc().toDate();
 
         // }
-        if (clinic) {
-            fdata["clinic"] = clinic;
+        if (clinic && !(req.user && req.user.role == "Clinic")) {
+            fdata["clinic"] = String(clinic);
         }
         if (dayname) {
             fdata["weekdayName"] = dayname;
@@ -363,7 +385,7 @@ exports.get_slot = async (req, res) => {
         const findholiday = {
             date: utdate,
             isHoliday: true,
-            doctor: doctor,
+            doctor: fdata['doctor'],
             status: "blocked"
         }
 
@@ -373,8 +395,8 @@ exports.get_slot = async (req, res) => {
         if (req.user && req.user.role == "Doctor") {
             findholiday['doctor'] = req.user._id;
         }
-        if (clinic) {
-            findholiday['clinic'] = clinic
+        if (clinic && !(req.user && req.user.role == "Clinic")) {
+            findholiday['clinic'] = String(clinic)
         }
 
         const isholiday = await Slot.findOne(findholiday);
@@ -392,8 +414,11 @@ exports.get_slot = async (req, res) => {
         if (req.user && req.user.role == "Doctor") {
             findisblocked['doctor'] = req.user._id;
         }
-        if (clinic) {
-            findisblocked['clinic'] = clinic
+        if (clinic && !(req.user && req.user.role == "Clinic")) {
+            findisblocked['clinic'] = String(clinic)
+        }
+        if (fdata['doctor']) {
+            findisblocked['doctor'] = fdata['doctor'];
         }
         const blockedSlots = await Slot.find(findisblocked);
         const slots = await Slot.find({ ...fdata, status: "available" }).populate([{
@@ -420,9 +445,11 @@ exports.get_slot = async (req, res) => {
                 date,
                 start_time: startTime,
                 end_time: endTime,
-                fdata,
                 status: blockedSlot ? 'blocked' : slot.status || 'available',
-                booking: blockedSlot ? await Booking.findOne({ booked_slot: blockedSlot._id }) : null,
+                // only staff/doctor may see who booked a slot
+                booking: blockedSlot && req.user && req.user.role !== "User"
+                    ? await Booking.findOne({ booked_slot: blockedSlot._id }).populate('user', 'name mobile gender dob custom_request_id').lean()
+                    : null,
                 blocked_id: blockedSlot ? blockedSlot._id : null
             };
         }));
@@ -433,7 +460,8 @@ exports.get_slot = async (req, res) => {
         });
 
     } catch (error) {
-        return res.status(500).json({ success: 0, message: "Server error", error: error.message });
+        console.error(error);
+        return res.status(500).json({ success: 0, message: "Server error" });
     }
 };
 exports.mark_holiday = async (req, res) => {
@@ -443,9 +471,19 @@ exports.mark_holiday = async (req, res) => {
         // if (!findclinic) {
         //     return res.json({ success: 0, message: "Only clinic can add slots", data: null })
         // }
-        const { date, clinic, doctor } = req.body;
+        let { date, clinic, doctor } = req.body;
         if (!date) {
             return res.json({ success: 0, message: "date is required", data: null })
+        }
+        if (req.user.role === "Doctor") {
+            doctor = req.user._id;
+            clinic = req.user.clinic;
+        } else if (req.user.role === "Clinic") {
+            clinic = req.user._id;
+            const own = await User.exists({ _id: doctor, clinic: req.user._id, role: "Doctor" });
+            if (!own) return res.status(403).json({ success: 0, message: "Doctor does not belong to your clinic", data: null });
+        } else if (!["Admin", "SubAdmin"].includes(req.user.role)) {
+            return res.status(403).json({ success: 0, message: "Not allowed", data: null });
         }
         const weekdays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
         const parsedDate = new Date(date);
@@ -476,12 +514,13 @@ exports.mark_holiday = async (req, res) => {
 
         return res.json({ success: 1, message: "holiday added successfully", data: resp });
     } catch (err) {
-        return res.json({ success: 1, message: err.message, data: null })
+        console.error(err);
+        return res.status(500).json({ success: 0, message: "Internal server error", data: null })
     }
 }
 exports.block_slot = async (req, res) => {
     try {
-        const finduser = await User.findOne({ _id: req.user._id });
+        const finduser = req.user; // already loaded by Auth (User or Admin account)
         if (!['Clinic', 'Doctor'].includes(finduser.role)) {
             return res.status(403).json({ success: 0, message: "Only clinic can add slots", data: null })
         }
@@ -494,7 +533,9 @@ exports.block_slot = async (req, res) => {
         const weekdays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
         const parsedDate = new Date(date);
         const weekdayname = weekdays[parsedDate.getDay()];
-        const findSlot = await Slot.findOne({ _id: slot, clinic: clinic_id, weekdayName: weekdayname });
+        const slotQuery = { _id: slot, clinic: clinic_id, weekdayName: weekdayname };
+        if (finduser.role === "Doctor") slotQuery.doctor = finduser._id;
+        const findSlot = await Slot.findOne(slotQuery);
         if (!findSlot) {
             return res.json({ success: 0, message: "No slot found" });
         }
@@ -532,9 +573,19 @@ exports.block_slot = async (req, res) => {
 exports.unblock_slot = async (req, res) => {
     try {
         const { blocked_id } = req.body;
-        const findBooking = await Booking.findOne({ booked_slot: blocked_id });
+        const own = { _id: blocked_id, status: "blocked" };
+        if (req.user.role === "Doctor") own.doctor = req.user._id;
+        else if (req.user.role === "Clinic") own.clinic = req.user._id;
+        else if (!["Admin", "SubAdmin"].includes(req.user.role)) {
+            return res.status(403).json({ success: 0, message: "Not allowed" });
+        }
+        const blocked = await Slot.findOne(own);
+        if (!blocked) {
+            return res.status(404).json({ success: 0, message: "Blocked slot not found" });
+        }
+        const findBooking = await Booking.findOne({ booked_slot: blocked_id, status: { $ne: "Cancelled" } });
         if (findBooking) {
-            return res.status(500).json({ success: 0, message: "Booking exists" })
+            return res.status(409).json({ success: 0, message: "A booking exists for this slot. Cancel or reschedule it first." })
         }
         const resp = await Slot.deleteOne({ _id: blocked_id });
         return res.json({ success: 1, message: "Deleted successfully" })

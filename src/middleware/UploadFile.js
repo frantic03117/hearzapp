@@ -1,12 +1,13 @@
 const multer = require("multer");
 const path = require("path");
+const crypto = require("crypto");
 
 const storage = multer.diskStorage({
     destination: (req, file, cb) => {
         cb(null, "uploads/");
     },
     filename: (req, file, cb) => {
-        cb(null, `${Date.now()}_${file.originalname}`);
+        cb(null, `${Date.now()}_${crypto.randomBytes(6).toString("hex")}${path.extname(file.originalname || "").toLowerCase()}`);
     },
 });
 
@@ -41,7 +42,7 @@ const UploadFile = (type) =>
     multer({
         storage,
         fileFilter: createFileFilter(type),
-        limits: { fileSize: 100 * 1024 * 1024 },
+        limits: { fileSize: 100 * 1024 * 1024, files: 5 },
     });
 
 module.exports = UploadFile;
