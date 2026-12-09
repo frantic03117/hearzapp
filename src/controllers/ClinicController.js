@@ -159,7 +159,7 @@ exports.get_clinics = async (req, res) => {
         // }
         if (for_booking) {
             const doctors = await User.find({ category: { $in: category.split(',') }, role: "Doctor" });
-            fdata['_id'] = { $in: doctors.map(itm => itm.clinic) }
+            fdata['_id'] = { $in: doctors.flatMap(itm => [itm.clinic, ...(itm.clinics || [])]).filter(Boolean) }
         }
         let project = {
             password: 0,
@@ -196,10 +196,20 @@ exports.get_clinics = async (req, res) => {
             {
                 $lookup: {
                     from: "users",
-                    localField: "_id",
-                    foreignField: "clinic",
+                    let: { clinicId: "$_id" },
                     as: "doctors",
                     pipeline: [
+                        // doctors linked through the primary clinic or the clinics list
+                        {
+                            $match: {
+                                $expr: {
+                                    $or: [
+                                        { $eq: ["$clinic", "$$clinicId"] },
+                                        { $in: ["$$clinicId", { $ifNull: ["$clinics", []] }] },
+                                    ],
+                                },
+                            },
+                        },
                         ...(findcategory && findcategory.length > 0
                             ? [
                                 {

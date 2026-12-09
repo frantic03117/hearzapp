@@ -3,6 +3,9 @@ const DoctorSpecialization = require("../models/DoctorSpecialization");
 const User = require("../models/User");
 const Specialization = require("../models/Specialization");
 
+// a doctor belongs to a clinic through `clinic` (primary) or the `clinics` list
+const inClinic = (f, id) => { f.$and = [...(f.$and || []), { $or: [{ clinic: id }, { clinics: id }] }]; };
+
 exports.handle_specility = async (req, res) => {
     const { doctor_id } = req.params;
     if (!['Admin', 'Clinic'].includes(req.user.role) && req.user._id.toString() !== String(doctor_id)) {
@@ -62,7 +65,7 @@ exports.getDoctorWithSpecialization = async (req, res) => {
         if (clinic && mongoose.Types.ObjectId.isValid(clinic)) {
             const findClinic = await User.findOne({ _id: clinic });
             if (findClinic) {
-                fdata['clinic'] = clinic;
+                inClinic(fdata, clinic);
             }
         }
         if (id) {
@@ -77,11 +80,11 @@ exports.getDoctorWithSpecialization = async (req, res) => {
             if (!findClinic) {
                 return res.json({ success: 0, message: "Clinic not found", data: [] });
             }
-            fdata['clinic'] = findClinic._id;
+            inClinic(fdata, findClinic._id);
         }
         if (req.user) {
             if (req.user.role == "Clinic") {
-                fdata['clinic'] = req.user._id
+                inClinic(fdata, req.user._id)
             }
         }
         if (languagesArr.length) {
@@ -127,6 +130,7 @@ exports.getDoctorWithSpecialization = async (req, res) => {
         const hidden = isStaff ? '' : '-aadhaar_number -aadhaar_front -aadhaar_back -pan_number -pan_image -fcm_token';
         const doctors = await User.find(fdata).select(hidden).populate('category').populate('category_fee.category')
             .populate('clinic', 'name slug email mobile address profile_image coordinates city state pincode role')
+            .populate('clinics', 'name slug email mobile address profile_image coordinates city state pincode role')
             .sort({ [sortField]: sortOrder }).skip(skip).limit(perPage);
         const pagination = { perPage, page, totalPages, totalDocs }
         return res.json({ success: 1, message: "List of doctors", data: doctors, pagination, sortOrder })
@@ -142,7 +146,7 @@ exports.handleDoctorVerify = async (req, res) => {
             return res.status(403).json({ success: 0, message: "Invalid request" });
         }
         const dq = { _id: id, role: 'Doctor' };
-        if (req.user.role === 'Clinic') dq.clinic = req.user._id; // a clinic can only verify its own doctors
+        if (req.user.role === 'Clinic') dq.$or = [{ clinic: req.user._id }, { clinics: req.user._id }]; // a clinic can only verify its own doctors
         const doctor = await User.findOne(dq);
         if (!doctor) return res.status(404).json({ success: 0, message: "Doctor not found" });
         const isverified = !doctor.is_verified;

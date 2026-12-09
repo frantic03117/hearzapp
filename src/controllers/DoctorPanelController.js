@@ -14,6 +14,8 @@ const Prescription = require("../models/Prescription");
 const PrescriptionCategory = require("../models/PrescriptionCategory");
 const UserOfflinePrescription = require("../models/UserOfflinePrescription");
 const { verifyPassword } = require("../utils/password");
+const { createAppointment, rescheduleAppointment } = require("../services/appointments");
+const { doctorClinicIds } = require("../services/schedule");
 const { ok, fail, serverError, getPaging, buildPagination, escapeRegex } = require("../utils/response");
 
 const TZ = "Asia/Kolkata";
@@ -99,6 +101,8 @@ function appointmentFilter(req) {
     if (payment_status) f.payment_status = { $regex: `^${escapeRegex(payment_status)}$`, $options: "i" };
     if (mode && ["Home", "Clinic", "Online"].includes(mode)) f.mode = mode;
     if (patient && isId(patient)) f.user = patient;
+    if (req.query.clinic && isId(req.query.clinic)) f.clinic = req.query.clinic;
+    if (req.query.rescheduled === "1") f.is_rescheduled = true;
     if (from || to) {
         f.start_at = {};
         if (from && moment(from, "YYYY-MM-DD", true).isValid()) f.start_at.$gte = moment.tz(from, TZ).startOf("day").toDate();
@@ -123,6 +127,9 @@ const APPOINTMENT_POPULATE = [
     { path: "user", select: PATIENT_FIELDS },
     { path: "clinic", select: "name mobile address profile_image" },
     { path: "service", select: "title" },
+    { path: "reschedule_history.by", select: "name role" },
+    { path: "reschedule_history.from_clinic", select: "name" },
+    { path: "reschedule_history.to_clinic", select: "name" },
 ];
 
 exports.appointments = async (req, res) => {
@@ -163,6 +170,8 @@ exports.exportAppointments = async (req, res) => {
             "Time": `${fmt(b.start_at, "hh:mm A")} - ${fmt(b.end_at, "hh:mm A")}`,
             "Status": b.status || "",
             "Payment": b.payment_status || "",
+            "Rescheduled": b.reschedule_count ? `Yes (${b.reschedule_count})` : "No",
+            "Booked By": b.created_by_role || "User",
         })), "Appointments", "appointments");
     } catch (err) {
         return serverError(res, err);
@@ -204,6 +213,59 @@ exports.updateAppointmentStatus = async (req, res) => {
         }
         await booking.save();
         return ok(res, booking, "Appointment updated successfully");
+    } catch (err) {
+        return serverError(res, err);
+    }
+};
+
+/* ------------------------------------------------- NEW APPOINTMENT / RESCHEDULE */
+exports.clinics = async (req, res) => {
+    try {
+        const ids = doctorClinicIds(req.user);
+        const rows = await User.find({ _id: { $in: ids }, role: "Clinic" }).select("name mobile address city profile_image").lean();
+        // primary clinic first
+        rows.sort((a, b) => ids.indexOf(String(a._id)) - ids.indexOf(String(b._id)));
+        return ok(res, rows, "My clinics");
+    } catch (err) {
+        return serverError(res, err);
+    }
+};
+
+// exact mobile lookup only – a doctor can't browse other patients
+exports.patientLookup = async (req, res) => {
+    try {
+        const mobile = String(req.query.mobile || "").replace(/\D/g, "");
+        if (mobile.length !== 10) return fail(res, "Enter a 10-digit mobile number");
+        const u = await User.findOne({ mobile, role: "User" }).select("name mobile gender dob custom_request_id").lean();
+        return ok(res, u || null, u ? "Patient found" : "No patient with this mobile number");
+    } catch (err) {
+        return serverError(res, err);
+    }
+};
+
+// POST /appointments  { patient_id | patient{name,mobile,gender,dob}, date, slot_id | start_time+end_time, clinic_id, mode, service?, notes? }
+exports.createAppointment = async (req, res) => {
+    try {
+        const out = await createAppointment(req.user, req.body, { paid: false });
+        if (out.error) return fail(res, out.error, out.status);
+        const row = await Booking.findById(out.booking._id).populate(APPOINTMENT_POPULATE).lean();
+        return ok(res, row, "Appointment created");
+    } catch (err) {
+        return serverError(res, err);
+    }
+};
+
+// PUT /appointments/:id/reschedule  { date, slot_id | start_time+end_time, clinic_id?, mode?, reason? }
+exports.rescheduleAppointment = async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!isId(id)) return fail(res, "Invalid appointment id");
+        const booking = await Booking.findOne({ _id: id, doctor: req.user._id });
+        if (!booking) return fail(res, "Appointment not found", 404);
+        const out = await rescheduleAppointment(req.user, booking, req.body);
+        if (out.error) return fail(res, out.error, out.status);
+        const row = await Booking.findById(id).populate(APPOINTMENT_POPULATE).lean();
+        return ok(res, row, "Appointment rescheduled");
     } catch (err) {
         return serverError(res, err);
     }
@@ -465,6 +527,7 @@ exports.profile = async (req, res) => {
         const me = await User.findOne({ _id: req.user._id })
             .select("-aadhaar_number -aadhaar_front -aadhaar_back -pan_number -pan_image -fcm_token")
             .populate("clinic", "name mobile email address profile_image")
+            .populate("clinics", "name mobile email address profile_image")
             .populate("category", "title").populate("category_fee.category", "title")
             .populate("state", "title").populate("city", "title").lean();
         delete me.password; delete me.jwt_token;

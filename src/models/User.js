@@ -103,6 +103,12 @@ const schema = new Schema({
         ref: "User",
         default: null
     },
+    // Doctors can work at several clinics. `clinic` stays as the primary one (= clinics[0]).
+    clinics: {
+        type: [{ type: Schema.Types.ObjectId, ref: "User" }],
+        default: undefined,
+        index: true
+    },
     mode: {
         type: [String]
     },

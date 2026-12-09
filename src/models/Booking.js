@@ -81,8 +81,33 @@ const bookingSchema = new Schema({
     payment_status: {
         type: String,
         default: "Pending"
+    },
+    // who created it: "User" (app, paid flow), "Doctor" / "Admin" / "Clinic" (panel, no payment)
+    created_by: { type: Schema.Types.ObjectId, ref: "User", default: null },
+    created_by_role: { type: String, default: "User" },
+    notes: { type: String, default: null },
+    // reschedule tracking
+    is_rescheduled: { type: Boolean, default: false, index: true },
+    reschedule_count: { type: Number, default: 0 },
+    reschedule_history: {
+        type: [new Schema({
+            from_start: Date,
+            from_end: Date,
+            from_clinic: { type: Schema.Types.ObjectId, ref: "User", default: null },
+            from_mode: String,
+            to_start: Date,
+            to_end: Date,
+            to_clinic: { type: Schema.Types.ObjectId, ref: "User", default: null },
+            to_mode: String,
+            by: { type: Schema.Types.ObjectId, ref: "User", default: null },
+            by_role: String,
+            reason: { type: String, default: null },
+            at: { type: Date, default: Date.now },
+        }, { _id: true })],
+        default: []
     }
 }, { timestamps: true });
+bookingSchema.index({ doctor: 1, start_at: 1 });
 bookingSchema.pre("save", async function (next) {
     if (!this.booking_id) {
         // Atomically increment counter

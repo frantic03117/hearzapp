@@ -36,6 +36,9 @@ const slotSchema = new mongoose.Schema({
     updatedAt: { type: Date, default: Date.now }
 }, { timestamps: true });
 
+slotSchema.index({ doctor: 1, date: 1, status: 1 });
+slotSchema.index({ doctor: 1, weekdayName: 1, status: 1 });
+
 const Slot = mongoose.model("Slot", slotSchema);
 
 module.exports = Slot;

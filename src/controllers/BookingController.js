@@ -6,6 +6,7 @@ const Razorpay = require("razorpay");
 const mongoose = require('mongoose');
 // const ObjectId = mongoose.Types.ObjectId;
 require('dotenv').config();
+const { createAppointment, rescheduleAppointment, rescheduleBlocker, USER_RESCHEDULE_HOURS, CLOSED } = require("../services/appointments");
 const keyid = process.env.TEST_KEY_ID;
 const secretid = process.env.TEST_SECRET_KEY;
 const razorpay_instance = new Razorpay({
@@ -13,119 +14,41 @@ const razorpay_instance = new Razorpay({
     key_secret: secretid
 });
 
+/**
+ * POST /booking  (app user). Books a doctor's slot at a clinic, online or in clinic.
+ * The time is blocked on the doctor's whole timeline (every clinic and mode).
+ */
 exports.create_booking = async (req, res) => {
-    const userId = req.user._id;
-    const { clinic_id, doctor_id, slot_id, booking_date, service } = req.body;
-    if (!service) {
-        return res.json({ success: 0, message: "Service is required", data: [] });
+    try {
+        if (req.user.role !== "User") {
+            return res.status(403).json({ success: 0, message: "Use the doctor or admin panel to create appointments for patients" });
+        }
+        const { clinic_id, doctor_id, slot_id, booking_date, service } = req.body;
+        if (!service) return res.json({ success: 0, message: "Service is required", data: [] });
+        if (![clinic_id, doctor_id, slot_id].every(v => mongoose.Types.ObjectId.isValid(v))) {
+            return res.status(400).json({ success: 0, message: "Invalid clinic, doctor or slot", data: [] });
+        }
+        const out = await createAppointment(req.user, req.body, { paid: true });
+        if (out.error) return res.status(out.status || 400).json({ success: 0, message: out.error, data: [] });
+        return res.json({ success: 1, message: "Booking successful", data: out.booking });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).json({ success: 0, message: "Internal server error", data: [] });
     }
-    if (![clinic_id, doctor_id, slot_id].every(v => mongoose.Types.ObjectId.isValid(v))) {
-        return res.status(400).json({ success: 0, message: "Invalid clinic, doctor or slot", data: [] });
+};
+/** POST /booking/manual (staff) — appointment without payment, with a slot or a custom time. */
+exports.create_manual_booking = async (req, res) => {
+    try {
+        const out = await createAppointment(req.user, req.body, { paid: false });
+        if (out.error) return res.status(out.status || 400).json({ success: 0, message: out.error, data: null });
+        const data = await Booking.findById(out.booking._id).populate([
+            { path: "user", select: "custom_request_id name mobile" }, { path: "doctor", select: "name" }, { path: "clinic", select: "name" },
+        ]).lean();
+        return res.json({ success: 1, message: "Appointment created", data });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).json({ success: 0, message: "Internal server error", data: null });
     }
-
-    const slots = await Slot.findOne({ _id: slot_id, clinic: clinic_id, doctor: doctor_id, status: "available" })
-        .lean();
-    const bookinguser = await User.findOne({ _id: userId, role: "User" });
-    if (!bookinguser) {
-        return res.json({ success: 0, message: "User is not registered with us. Please register first." });
-    }
-    const finddoctor = await User.findOne({ _id: doctor_id });
-    // const finddoctor = await User.findOne({ clinic: clinic_id, role: "Doctor", category :{$in : [service]} });
-    // const findService = finddoctor.category.includes(service);
-    // if (!findService) {
-    //     return res.json({ success: 0, message: "Service is required", data: [] });
-    // }
-    // if (!finddoctor) {
-    //     return res.json({ success: 0, message: "Doctor not found" });
-    // }
-    if (!slots) {
-        return res.status(400).json({ success: 0, message: "Slot not available or already booked" });
-    }
-    const isBlocked = await Slot.findOne({ slot_id: slot_id, date: moment.tz(booking_date, "Asia/Kolkata").startOf("day").utc().toDate() });
-    if (isBlocked) {
-        return res.json({ success: 0, data: [], message: "This slot is already booked" });
-    }
-
-    // Extract the time part from slot and apply it to the booking_date
-    const slotStart = moment(`${booking_date} ${slots.start_time}`).tz("Asia/Kolkata").format("HH:mm");
-    const slotEnd = moment(`${booking_date} ${slots.end_time}`).tz("Asia/Kolkata").format("HH:mm");
-    const start_at = moment.tz(`${booking_date} ${slotStart}`, "YYYY-MM-DD HH:mm", "Asia/Kolkata").utc().toDate();
-    const end_at = moment.tz(`${booking_date} ${slotEnd}`, "YYYY-MM-DD HH:mm", "Asia/Kolkata").utc().toDate();
-    // return res.json({ start_at, end_at });
-    const consult_amount = finddoctor?.consultation_charge ?? 2000;
-    const totalDocs = await Booking.countDocuments();
-    const bdata = {
-        request_id: parseInt(totalDocs) + 1,
-        clinic: clinic_id,
-        mode: req.body.mode ?? "Online",
-        user: userId,
-        doctor: doctor_id,
-        service: service,
-        booking_date: moment.tz(booking_date, "Asia/Kolkata").startOf("day").utc().toDate(),
-        start_at,
-        end_at,
-        consultation_charge: consult_amount,
-        duration: (end_at.getTime() - start_at.getTime()) / 60000,
-        status: "pending"
-    };
-    const weekdays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-    const parsedDate = new Date(booking_date);
-    const weekdayname = weekdays[parsedDate.getDay()];
-
-    const blockdata = {
-        clinic: clinic_id,
-        weekdayName: weekdayname,
-        status: "blocked",
-        "doctor": doctor_id,
-        "slot_id": slots._id,
-        service: service,
-        date: moment.tz(booking_date, "Asia/Kolkata").startOf("day").utc().toDate(),
-        start_time: slots.start_time,
-        end_time: slots.end_time,
-        createdAt: new Date()
-    }
-    // console.log(bdata);
-    // return res.json({ bdata });
-    const blockedSlot = await Slot.create(blockdata);
-    bdata['booked_slot'] = blockedSlot._id;
-    console.log(bdata);
-    const booking = await Booking.create(bdata);
-    const booking_id = booking._id;
-    const payment_data = {
-        amount: parseFloat(consult_amount) * 100,
-        currency: "INR",
-        receipt: booking_id
-    }
-    // await razorpay_instance.orders.create(payment_data, async function (err, order) {
-    //     const order_id = order.id;
-    //     const udata = {
-    //         gateway_order_id: order_id,
-    //         payment_gateway_request: order
-    //     }
-    //     const options = {
-    //         key: keyid,
-    //         amount: consult_amount, // Amount in paise
-    //         currency: "INR",
-    //         name: "Soft Hear Hearing Aid Clinic",
-    //         description: "Create Appointment",
-    //         order_id: order_id,
-    //         // handler: (response) => {
-    //         //     console.log(response);
-    //         //     alert("Payment Successful!");
-    //         // },
-    //         prefill: {
-    //             name: bookinguser.name,
-    //             email: bookinguser.email,
-    //             contact: bookinguser.mobile,
-    //         },
-    //         theme: {
-    //             color: "#F37254",
-    //         },
-    //     };
-    //     const updatedbooking = await Booking.findOneAndUpdate({ _id: booking_id }, { $set: udata }, { new: true });
-    //     return res.json({ success: 1, message: "Booking successful", data: updatedbooking, options });
-    // });
-    return res.json({ success: 1, message: "Booking successful", data: booking });
 };
 exports.get_booking = async (req, res) => {
     try {
@@ -147,7 +70,7 @@ exports.get_booking = async (req, res) => {
             // SECURITY: only allow plain equality filters on known fields (no $where / operators)
             let parsed = {};
             try { parsed = JSON.parse(filters); } catch (_) { parsed = {}; }
-            const ALLOWED = ['status', 'payment_status', 'mode', 'user', 'doctor', 'clinic', 'service', 'manual_booking_id', 'bill_no'];
+            const ALLOWED = ['status', 'payment_status', 'mode', 'user', 'doctor', 'clinic', 'service', 'manual_booking_id', 'bill_no', 'is_rescheduled', 'created_by_role'];
             const esc = (x) => String(x).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').slice(0, 100);
             for (const k of ALLOWED) {
                 const v = parsed?.[k];
@@ -190,13 +113,20 @@ exports.get_booking = async (req, res) => {
         {
             path: "doctor",
             select: 'custom_request_id name mobile gender dob address role profile_image'
-        }
+        },
+        { path: "reschedule_history.by", select: "name role" },
+        { path: "reschedule_history.from_clinic", select: "name" },
+        { path: "reschedule_history.to_clinic", select: "name" },
         ]).sort({ booking_date: -1 }).skip(skip).limit(perPage).lean();
         bookings = bookings.map(booking => ({
             ...booking,
             start_at: moment.utc(booking.start_at).tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss"),
             end_at: moment.utc(booking.end_at).tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss"),
-            booking_date: moment.utc(booking.booking_date).tz("Asia/Kolkata").format("YYYY-MM-DD")
+            booking_date: moment.utc(booking.booking_date).tz("Asia/Kolkata").format("YYYY-MM-DD"),
+            can_reschedule: !rescheduleBlocker(req.user, booking),
+            reschedule_until: role === "User" && booking.start_at
+                ? moment.utc(booking.start_at).subtract(USER_RESCHEDULE_HOURS, "hours").tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss")
+                : null,
         }));
         const pagination = { perPage, page, totalPages, totalDocs };
         return res.json({ success: 1, message: "List of bookings", data: bookings, pagination });
@@ -208,102 +138,47 @@ exports.get_booking = async (req, res) => {
 exports.cancel_booking = async (req, res) => {
     try {
         const { booking_id } = req.body;
+        if (!mongoose.Types.ObjectId.isValid(booking_id)) return res.status(400).json({ success: 0, message: "Invalid booking id" });
         const fdata = { _id: booking_id };
-        if (req.user.role == "User") {
-            fdata['user'] = req.user._id
-        }
+        if (req.user.role == "User") fdata['user'] = req.user._id;
+        if (req.user.role == "Doctor") fdata['doctor'] = req.user._id;
+        if (req.user.role == "Clinic") fdata['clinic'] = req.user._id;
         const bookingdata = await Booking.findOne(fdata);
-        if (!bookingdata) {
-            return res.json({ success: 0, message: "Invalid booking id" });
-        }
-        const blocked_slot = bookingdata.booked_slot;
-        const findBookedSlot = await Slot.findOne({ _id: blocked_slot });
-        if (!findBookedSlot) {
-            return res.json({ success: 0, message: "No Slot found" });
-        }
-        await Slot.deleteOne({ _id: blocked_slot });
-        const udata = {
-            status: "Cancelled",
-            booked_slot: null
-        }
-        await Booking.findOneAndUpdate({ _id: booking_id }, { $set: udata });
-        return res.json({ success: 1, message: "Booking updated successfully", data: [] });
-
-
+        if (!bookingdata) return res.json({ success: 0, message: "Invalid booking id" });
+        if (CLOSED.includes(bookingdata.status)) return res.json({ success: 0, message: `Appointment is already ${bookingdata.status}` });
+        if (bookingdata.booked_slot) await Slot.deleteOne({ _id: bookingdata.booked_slot });
+        await Booking.updateOne({ _id: booking_id }, { $set: { status: "Cancelled", booked_slot: null } });
+        return res.json({ success: 1, message: "Booking cancelled", data: [] });
     } catch (err) {
-        return res.json({ success: 0, message: err.message })
+        console.error(err);
+        return res.status(500).json({ success: 0, message: "Internal server error" });
     }
 }
+/**
+ * PUT /booking/update  body { booking_id, booking_date, slot_id | start_time+end_time, clinic_id?, mode?, reason? }
+ * Patients may reschedule only until 24 hours before the appointment. Every move is recorded.
+ */
 exports.update_booking = async (req, res) => {
     try {
-        const { clinic_id, doctor_id, slot_id, booking_date, booking_id } = req.body;
-        const fdata = {
-            _id: booking_id
-        }
+        const { booking_id } = req.body;
         if (!mongoose.Types.ObjectId.isValid(booking_id)) {
             return res.status(400).json({ success: 0, message: "Invalid booking id" });
         }
-        if (req.user.role == "User") {
-            fdata['user'] = req.user._id
-        }
-        if (req.user.role == "Doctor") {
-            fdata['doctor'] = req.user._id
-        }
-        if (req.user.role == "Clinic") {
-            fdata['clinic'] = req.user._id
-        }
+        const fdata = { _id: booking_id };
+        if (req.user.role == "User") fdata['user'] = req.user._id;
+        else if (req.user.role == "Doctor") fdata['doctor'] = req.user._id;
+        else if (req.user.role == "Clinic") fdata['clinic'] = req.user._id;
+        else if (!["Admin", "SubAdmin"].includes(req.user.role)) return res.status(403).json({ success: 0, message: "Not allowed" });
         const findbooking = await Booking.findOne(fdata);
-        if (!findbooking) {
-            return res.json({ success: 0, message: "Invalid booking id" });
-        }
-        const slots = await Slot.findOne({ _id: slot_id, doctor: doctor_id, status: "available" })
-            .lean();
-        if (!slots) {
-            return res.status(400).json({ success: 0, message: "Slot not available or already booked" });
-        }
-        const isBlocked = await Slot.findOne({ slot_id: slot_id, date: moment.tz(booking_date, "Asia/Kolkata").startOf("day").utc().toDate() });
-        if (isBlocked) {
-            return res.json({ success: 0, data: [], message: "This slot is already booked" });
-        }
+        if (!findbooking) return res.status(404).json({ success: 0, message: "Invalid booking id" });
 
-        // Extract the time part from slot and apply it to the booking_date
-        const slotStart = moment(`${booking_date} ${slots.start_time}`).tz("Asia/Kolkata").format("HH:mm");
-        const slotEnd = moment(`${booking_date} ${slots.end_time}`).tz("Asia/Kolkata").format("HH:mm");
-        const start_at = moment.tz(`${booking_date} ${slotStart}`, "YYYY-MM-DD HH:mm", "Asia/Kolkata").utc().toDate();
-        const end_at = moment.tz(`${booking_date} ${slotEnd}`, "YYYY-MM-DD HH:mm", "Asia/Kolkata").utc().toDate();
-        // return res.json({ start_at, end_at });
-        const bdata = {
-            doctor: doctor_id,
-            booking_date: moment.tz(booking_date, "Asia/Kolkata").startOf("day").utc().toDate(),
-            start_at,
-            end_at,
-            duration: (end_at.getTime() - start_at.getTime()) / 60000,
-            status: "booked"
-        };
-        const weekdays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-        const parsedDate = new Date(booking_date);
-        const weekdayname = weekdays[parsedDate.getDay()];
-
-        const blockdata = {
-            weekdayName: weekdayname,
-            status: "blocked",
-            clinic: clinic_id,
-            "doctor": doctor_id,
-            "slot_id": slots._id,
-            date: moment.tz(booking_date, "Asia/Kolkata").startOf("day").utc().toDate(),
-            start_time: slots.start_time,
-            end_time: slots.end_time,
-            createdAt: new Date()
-        }
-        // console.log(bdata);
-        // return res.json({ bdata });
-        await Slot.deleteOne({ _id: findbooking.booked_slot });
-        const blockedSlot = await Slot.create(blockdata);
-        bdata['booked_slot'] = blockedSlot._id;
-        const new_booking = await Booking.findOneAndUpdate({ _id: booking_id }, { $set: bdata }, { new: true }).populate('booked_slot');
-        return res.json({ success: 1, message: "Booking updated successfully", data: new_booking })
+        const out = await rescheduleAppointment(req.user, findbooking, req.body);
+        if (out.error) return res.status(out.status || 400).json({ success: 0, message: out.error, data: [] });
+        const data = await Booking.findById(out.booking._id).populate('booked_slot').lean();
+        return res.json({ success: 1, message: "Appointment rescheduled", data });
     } catch (err) {
-        return res.json({ success: 0, message: err.message })
+        console.error(err);
+        return res.status(500).json({ success: 0, message: "Internal server error" });
     }
 }
 exports.update_payment_status = async (req, res) => {

@@ -10,10 +10,15 @@ router.use(Auth, allowRoles("Doctor"));
 
 router.get("/dashboard", c.dashboard);
 
+router.get("/clinics", c.clinics);
+router.get("/patient-lookup", rateLimit({ windowMs: 60 * 1000, max: 30 }), c.patientLookup);
+
 router.get("/appointments", c.appointments);
+router.post("/appointments", c.createAppointment);
 router.get("/appointments/export", c.exportAppointments);
 router.get("/appointments/:id", c.appointment);
 router.put("/appointments/:id/status", c.updateAppointmentStatus);
+router.put("/appointments/:id/reschedule", c.rescheduleAppointment);
 
 router.get("/patients", c.patients);
 router.get("/patients/export", c.exportPatients);

@@ -8,6 +8,25 @@ const { escapeRegex } = require("../utils/response");
 const PROTECTED_FIELDS = ['role', 'roles', 'password', 'is_verified', 'is_deleted', 'jwt_token', 'fcm_token_admin', 'request_id', 'custom_request_id', '_id', 'createdAt', 'updatedAt'];
 const SENSITIVE_PROJECTION = { password: 0, jwt_token: 0, aadhaar_number: 0, aadhaar_front: 0, aadhaar_back: 0, pan_number: 0, pan_image: 0, fcm_token: 0 };
 const stripFields = (obj, fields) => { fields.forEach(f => delete obj[f]); return obj; };
+/**
+ * Admin sets a doctor's clinics: `clinics` (array or JSON string, first = primary) or legacy single `clinic`.
+ * -> { data: { clinic, clinics } } | { data: {} } when nothing sent | { error }
+ */
+async function normalizeClinics(body) {
+    let list;
+    if (body.clinics !== undefined) {
+        list = body.clinics;
+        if (typeof list === 'string') { try { list = JSON.parse(list); } catch (_) { list = list ? list.split(',') : []; } }
+        if (!Array.isArray(list)) return { error: 'clinics must be a list' };
+    } else if (body.clinic !== undefined) {
+        list = body.clinic ? [body.clinic] : [];
+    } else return { data: {} };
+    const ids = [...new Set(list.map(c => String(c && c._id ? c._id : c)).filter(Boolean))];
+    if (ids.some(c => !mongoose.Types.ObjectId.isValid(c))) return { error: 'Invalid clinic' };
+    const found = await User.countDocuments({ _id: { $in: ids }, role: 'Clinic' });
+    if (found !== ids.length) return { error: 'One or more clinics were not found' };
+    return { data: { clinic: ids[0] || null, clinics: ids } };
+}
 const jwt = require('jsonwebtoken');
 const { default: mongoose } = require("mongoose");
 const UserOfflinePrescription = require("../models/UserOfflinePrescription");
@@ -136,7 +155,7 @@ exports.update_profile = async (req, res) => {
         // Only Admin (any user) or Clinic (its own doctors) may update somebody else
         if (!isSelf) {
             if (req.user.role === 'Clinic') {
-                const own = await User.exists({ _id: id, clinic: req.user._id });
+                const own = await User.exists({ _id: id, $or: [{ clinic: req.user._id }, { clinics: req.user._id }] });
                 if (!own) return res.status(403).json({ success: 0, message: "You are not allowed to update this user", data: null });
             } else if (!['Admin', 'SubAdmin'].includes(req.user.role)) {
                 return res.status(403).json({ success: 0, message: "You are not allowed to update this user", data: null });
@@ -172,12 +191,15 @@ exports.update_profile = async (req, res) => {
         if (!data.password) delete data.password; // empty password field in edit forms = keep current
         if (req.user.role === 'Admin') {
             stripFields(data, PROTECTED_FIELDS.filter(f => !['is_verified', 'password'].includes(f)));
+            const cl = await normalizeClinics(req.body);
+            if (cl.error) return res.json({ success: 0, message: cl.error, data: null });
+            delete data.clinics; Object.assign(data, cl.data);
         } else if (req.user.role === 'Clinic' && !isSelf) {
             stripFields(data, PROTECTED_FIELDS.filter(f => f !== 'password'));
-            delete data.clinic;
+            delete data.clinic; delete data.clinics;
         } else {
             stripFields(data, PROTECTED_FIELDS);
-            delete data.clinic;
+            delete data.clinic; delete data.clinics;
         }
         if (req.body.mode) {
             data['mode'] = typeof req.body.mode === 'string' ? JSON.parse(req.body.mode) : req.body.mode
@@ -305,7 +327,7 @@ exports.user_list = async (req, res) => {
         }
 
         if (req.user && req.user.role == "Clinic" && fdata.role !== "User") {
-            fdata["clinic"] = req.user._id;
+            fdata["$and"] = [{ $or: [{ clinic: req.user._id }, { clinics: req.user._id }] }];
         }
 
         if (keyword) {
@@ -316,7 +338,7 @@ exports.user_list = async (req, res) => {
                 { mobile: { $regex: kw, $options: "i" } },
             ];
             if (type?.toLowerCase() == "user") {
-                delete fdata.clinic;
+                delete fdata.$and;
             }
         }
 
@@ -681,14 +703,20 @@ exports.store_profile = async (req, res) => {
             is_verified: false
         };
         // Only Admin / Clinic (authenticated /register) may directly attach a clinic to a doctor
+        delete data.clinics;
         if (!req.user || !['Admin', 'Clinic'].includes(req.user.role)) {
             delete data.clinic;
         } else if (req.user.role === 'Clinic') {
             data.clinic = req.user._id;
+            data.clinics = [req.user._id];
         }
 
         if (role === "Doctor") {
-            if (req.user && req.user.role === 'Admin') data['clinic'] = req.body.clinic || null;
+            if (req.user && req.user.role === 'Admin') {
+                const cl = await normalizeClinics(req.body);
+                if (cl.error) return res.json({ success: 0, message: cl.error, data: null });
+                Object.assign(data, { clinic: null, clinics: [] }, cl.data);
+            }
 
             if (req.body.category) {
                 const ctg = JSON.parse(req.body.category);
