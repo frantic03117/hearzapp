@@ -171,7 +171,60 @@ async function scheduleClash(doctorId, clinicId, weekday, startMin, endMin, date
     return `On ${weekday} the doctor already works at ${hit[0].clinic?.name || "another clinic"} from ${toHHmm(from)} to ${toHHmm(to)}. A doctor can't be at two clinics at the same time.`;
 }
 
+/**
+ * Breaks inside a day's timings, e.g. [{ start: "12:00", end: "13:00" }] (array or JSON string).
+ * -> { breaks: [[startMin, endMin]] } sorted, or { error }
+ */
+function parseBreaks(raw, startMin, endMin) {
+    let list = raw;
+    if (list === undefined || list === null || list === "") return { breaks: [] };
+    if (typeof list === "string") { try { list = JSON.parse(list); } catch (_) { return { error: "breaks must be a list" }; } }
+    if (!Array.isArray(list)) return { error: "breaks must be a list" };
+    if (list.length > 10) return { error: "At most 10 breaks per day" };
+    const out = [];
+    for (const b of list) {
+        const s = toMin(b?.start ?? b?.start_time), e = toMin(b?.end ?? b?.end_time);
+        if (Number.isNaN(s) || Number.isNaN(e) || s >= e) return { error: "Each break needs a start time before its end time" };
+        if (s < startMin || e > endMin) return { error: `Break ${toHHmm(s)}–${toHHmm(e)} must be inside ${toHHmm(startMin)}–${toHHmm(endMin)}` };
+        out.push([s, e]);
+    }
+    out.sort((a, b) => a[0] - b[0]);
+    for (let i = 1; i < out.length; i++) {
+        if (out[i][0] < out[i - 1][1]) return { error: `Breaks ${toHHmm(out[i - 1][0])}–${toHHmm(out[i - 1][1])} and ${toHHmm(out[i][0])}–${toHHmm(out[i][1])} overlap` };
+    }
+    return { breaks: out };
+}
+
+/**
+ * Slot times for one day: consecutive slots of `duration` with `gap` between them,
+ * skipping every break. After a break the next slot starts exactly when the break ends.
+ */
+function buildTimes(startMin, endMin, duration, gap, breaks = []) {
+    const times = [];
+    let s = startMin;
+    while (s + duration <= endMin) {
+        const hit = breaks.find(([bs, be]) => overlaps(s, s + duration, bs, be));
+        if (hit) { s = hit[1]; continue; }
+        times.push([s, s + duration]);
+        s += duration + gap;
+    }
+    return times;
+}
+
+/** Breaks seen in saved slots: gaps longer than the usual gap between patients. */
+function breaksFromSlots(sorted) {
+    const gaps = [];
+    for (let i = 1; i < sorted.length; i++) gaps.push([toMin(sorted[i - 1].end_time), toMin(sorted[i].start_time)]);
+    if (!gaps.length) return [];
+    const count = new Map();
+    for (const [a, b] of gaps) count.set(b - a, (count.get(b - a) || 0) + 1);
+    // the most common gap is the normal gap between patients (ties -> the smaller one)
+    const usual = [...count.entries()].sort((x, y) => y[1] - x[1] || x[0] - y[0])[0][0];
+    return gaps.filter(([a, b]) => b - a > usual).map(([a, b]) => ({ from: toHHmm(a), to: toHHmm(b) }));
+}
+
 module.exports = {
+    parseBreaks, buildTimes, breaksFromSlots,
     TZ, WEEKDAYS, FREE_STATUSES, isId, idStr, doctorClinicIds, toMin, toHHmm, overlaps, dayInfo, istDateTime,
     getDoctorDay, whyBusy, reserve, templateSlot, scheduleClash,
 };

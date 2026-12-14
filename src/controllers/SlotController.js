@@ -82,9 +82,12 @@ exports.create_slot = async (req, res) => {
         }
         if (!targets.length) return res.json({ success: 0, message: "Doctors not found" });
 
+        // breaks, e.g. lunch 13:00-14:00: no slots are made inside them
+        const br = S.parseBreaks(req.body.breaks, startMin, endMin);
+        if (br.error) return res.json({ success: 0, message: br.error });
+
         // generate times once
-        const times = [];
-        for (let s = startMin; s + durationMins <= endMin; s += durationMins + gapMins) times.push([s, s + durationMins]);
+        const times = S.buildTimes(startMin, endMin, durationMins, gapMins, br.breaks);
         if (!times.length) return res.json({ success: 0, message: "No valid slots generated." });
 
         const toSave = [], skipped = [];
@@ -131,6 +134,7 @@ exports.get_schedule = async (req, res) => {
         if (!["Doctor", "Clinic", "Admin", "SubAdmin"].includes(me.role)) return res.status(403).json({ success: 0, message: "Not allowed" });
 
         const slots = await Slot.find(filter).populate("clinic", "name").lean();
+        slots.sort((a, b) => a.start_time.localeCompare(b.start_time));
         const map = new Map();
         for (const s of slots) {
             const key = `${S.idStr(s.clinic)}|${s.weekdayName}`;
@@ -138,8 +142,10 @@ exports.get_schedule = async (req, res) => {
             m.slots++;
             if (s.start_time < m.from) m.from = s.start_time;
             if (s.end_time > m.to) m.to = s.end_time;
+            (m._list = m._list || []).push(s);
             map.set(key, m);
         }
+        for (const m of map.values()) { m.breaks = S.breaksFromSlots(m._list); delete m._list; }
         const order = (d) => (S.WEEKDAYS.indexOf(d) + 6) % 7; // Monday first
         const data = [...map.values()].sort((a, b) => order(a.weekday) - order(b.weekday) || a.from.localeCompare(b.from));
         return res.json({ success: 1, message: "Schedule fetched", data });
