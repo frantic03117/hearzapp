@@ -401,10 +401,14 @@ add("/doctor-panel/change-password", "put", op(T_DP, "Change my password", {
 
 /* ---------- Prescriptions (legacy app API) */
 const T_RX = "Prescriptions";
-add("/prescription/category", "get", op(T_RX, "Prescription categories"));
-add("/prescription/category", "post", op(T_RX, "Create category", { auth: ADMIN, body: body({ title: STR, order: INT }, ["title"]) }));
-add("/prescription/category/update/{id}", "put", op(T_RX, "Update category", { auth: ADMIN, params: [p("id")], body: body({ title: STR, order: INT }, ["title"]) }));
-add("/prescription/category/delete/{id}", "delete", op(T_RX, "Delete category", { auth: ADMIN, params: [p("id")] }));
+add("/prescription/category", "get", op(T_RX, "Prescription categories (sorted by order)", {
+    description: "Without page/perPage the full list is returned. Each row has `used` = number of prescriptions in it.",
+    params: [q("keyword", STR, "Title search"), q("id", ID), ...PAGE_OPTIONAL],
+}));
+const RXCAT_BODY = body({ title: d(STR, "2-100 characters, unique", { minLength: 2, maxLength: 100 }), order: d(INT, "Position in the list (0 or more). Default: at the end", { minimum: 0 }) }, ["title"]);
+add("/prescription/category", "post", op(T_RX, "Create category", { auth: ADMIN, body: RXCAT_BODY }));
+add("/prescription/category/update/{id}", "put", op(T_RX, "Update category", { auth: ADMIN, params: [p("id")], body: RXCAT_BODY }));
+add("/prescription/category/delete/{id}", "delete", op(T_RX, "Delete category", { auth: ADMIN, params: [p("id")], description: "Refused (409) while prescriptions use it." }));
 add("/prescription", "get", op(T_RX, "List prescriptions", { params: [q("user", ID), q("doctor", ID)], description: "Users see their own; doctors theirs." }));
 const RX2 = body({ user: d(ID, "Patient"), category: ID, text: STR }, ["user", "category", "text"]);
 add("/prescription", "post", op(T_RX, "Write a prescription", { auth: "Doctor or Admin", body: RX2 }));

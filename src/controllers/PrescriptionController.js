@@ -12,37 +12,99 @@ const makeSlug = (title) => {
         .replace(/\s+/g, '-')
         .replace(/-+/g, '-');
 }
+const escapeRegex = (v) => String(v).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Validate { title, order } -> { data } | { error } */
+async function categoryInput(body, id = null) {
+    const title = String(body.title ?? "").trim();
+    if (title.length < 2 || title.length > 100) return { error: "Title must be 2-100 characters" };
+    const slug = makeSlug(title);
+    if (!slug) return { error: "Title must contain letters or numbers" };
+    const dup = await PrescriptionCategory.findOne({ slug, ...(id ? { _id: { $ne: id } } : {}) }).lean();
+    if (dup) return { error: `A category called "${dup.title}" already exists` };
+    const data = { title, slug };
+    if (body.order !== undefined && body.order !== null && body.order !== "") {
+        const order = Number(body.order);
+        if (!Number.isInteger(order) || order < 0 || order > 100000) return { error: "Order must be a whole number (0 or more)" };
+        data.order = order;
+    }
+    return { data };
+}
+
 exports.create_category = async (req, res) => {
     try {
-        const data = { ...req.body };
-        const title = req.body.title;
-        data['slug'] = makeSlug(title);
-        const resp = await PrescriptionCategory.create(data);
-        return res.json({ success: 1, message: "PrescriptionCategory created successfull", data: resp });
+        const v = await categoryInput(req.body);
+        if (v.error) return res.status(400).json({ success: 0, message: v.error, data: null });
+        if (v.data.order === undefined) {
+            const last = await PrescriptionCategory.findOne().sort({ order: -1 }).select("order").lean();
+            v.data.order = (last?.order ?? 0) + 1;
+        }
+        const resp = await PrescriptionCategory.create(v.data);
+        return res.json({ success: 1, message: "Category created", data: resp });
     } catch (err) {
-        return res.json({ success: 0, message: err.message });
+        console.error(err);
+        return res.status(500).json({ success: 0, message: "Server error", data: null });
     }
 }
 exports.update_category = async (req, res) => {
     try {
         const { id } = req.params;
-        const data = { ...req.body };
-        const title = req.body.title;
-        data['slug'] = makeSlug(title);
-        const resp = await PrescriptionCategory.findOneAndUpdate({ _id: id }, { $set: data });
-        return res.json({ success: 1, message: "PrescriptionCategory created successfull", data: resp });
+        if (!isId(id)) return res.status(400).json({ success: 0, message: "Invalid id", data: null });
+        const v = await categoryInput(req.body, id);
+        if (v.error) return res.status(400).json({ success: 0, message: v.error, data: null });
+        const resp = await PrescriptionCategory.findOneAndUpdate({ _id: id }, { $set: v.data }, { new: true });
+        if (!resp) return res.status(404).json({ success: 0, message: "Category not found", data: null });
+        return res.json({ success: 1, message: "Category updated", data: resp });
     } catch (err) {
-        return res.json({ success: 0, message: err.message });
+        console.error(err);
+        return res.status(500).json({ success: 0, message: "Server error", data: null });
     }
 }
 exports.delete_category = async (req, res) => {
-    const { id } = req.params;
-    const resp = await PrescriptionCategory.deleteOne({ _id: id });
-    return res.json({ success: 1, message: "PrescriptionCategory deleted successfull", data: resp });
+    try {
+        const { id } = req.params;
+        if (!isId(id)) return res.status(400).json({ success: 0, message: "Invalid id", data: null });
+        const used = await Prescription.countDocuments({ category: id });
+        if (used) {
+            return res.status(409).json({ success: 0, message: `This category is used by ${used} prescription(s) and can't be deleted. Rename it instead.`, data: { used } });
+        }
+        const resp = await PrescriptionCategory.deleteOne({ _id: id });
+        if (!resp.deletedCount) return res.status(404).json({ success: 0, message: "Category not found", data: null });
+        return res.json({ success: 1, message: "Category deleted", data: resp });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).json({ success: 0, message: "Server error", data: null });
+    }
 }
+/**
+ * GET /prescription/category?keyword=&page=&perPage=
+ * Without page/perPage: the full list (apps and the doctor panel use this).
+ * Each row has `used` = number of prescriptions in that category.
+ */
 exports.get_category = async (req, res) => {
-    const resp = await PrescriptionCategory.find();
-    return res.json({ success: 1, message: "List of Category", data: resp });
+    try {
+        const filter = {};
+        if (req.query.keyword) filter.title = { $regex: escapeRegex(String(req.query.keyword).slice(0, 100)), $options: "i" };
+        if (req.query.id && isId(req.query.id)) filter._id = req.query.id;
+        const paged = req.query.page !== undefined || req.query.perPage !== undefined;
+        const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+        const perPage = Math.min(Math.max(parseInt(req.query.perPage, 10) || 25, 1), 100);
+        let q = PrescriptionCategory.find(filter).sort({ order: 1, title: 1 }).lean();
+        if (paged) q = q.skip((page - 1) * perPage).limit(perPage);
+        const [rows, totalDocs] = await Promise.all([q, paged ? PrescriptionCategory.countDocuments(filter) : Promise.resolve(0)]);
+        const counts = await Prescription.aggregate([
+            { $match: { category: { $in: rows.map((r) => r._id) } } },
+            { $group: { _id: "$category", n: { $sum: 1 } } },
+        ]);
+        const used = new Map(counts.map((c) => [String(c._id), c.n]));
+        const data = rows.map((r) => ({ ...r, used: used.get(String(r._id)) || 0 }));
+        const out = { success: 1, message: "List of Category", data };
+        if (paged) out.pagination = { page, perPage, totalPages: Math.ceil(totalDocs / perPage), totalDocs };
+        return res.json(out);
+    } catch (err) {
+        console.error(err);
+        return res.status(500).json({ success: 0, message: "Server error", data: [] });
+    }
 }
 exports.write_perscription = async (req, res) => {
     const { category, text, user } = req.body;
