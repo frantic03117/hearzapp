@@ -125,10 +125,24 @@ async function createAppointment(actor, body, { paid }) {
     }
 }
 
+/** Booking fields a patient can never send to the reschedule endpoint. */
+const USER_LOCKED_FIELDS = [
+    "status", "payment_status", "gateway_order_id", "payment_gateway_request", "payment_gateway_response",
+    "consultation_charge", "amount", "fee", "price", "discount", "voucher", "promo_code",
+    "user", "doctor", "doctor_id", "service", "booked_slot", "duration", "start_time", "end_time",
+    "is_rescheduled", "reschedule_count", "reschedule_history", "created_by", "created_by_role",
+    "bill_no", "manual_booking_id", "request_id", "is_completed",
+];
+
+/** Payment went through (Razorpay sets payment_status "Success"). */
+const isPaid = (booking) => ["success", "paid"].includes(String(booking?.payment_status || "").toLowerCase());
+
 /** Can this actor reschedule this booking now? */
 function rescheduleBlocker(actor, booking) {
     if (CLOSED.includes(booking.status)) return `A ${booking.status.toLowerCase()} appointment can't be rescheduled`;
     if (actor.role === "User") {
+        // patients may only move bookings they have paid for (unpaid / free ones: ask the clinic)
+        if (!isPaid(booking)) return "Only paid appointments can be rescheduled. Please complete the payment or contact the clinic.";
         const hoursLeft = moment(booking.start_at).diff(moment(), "minutes") / 60;
         if (hoursLeft < USER_RESCHEDULE_HOURS) return `Appointments can only be rescheduled at least ${USER_RESCHEDULE_HOURS} hours before the start time. Please contact the clinic.`;
     }
@@ -142,6 +156,13 @@ function rescheduleBlocker(actor, booking) {
 async function rescheduleAppointment(actor, booking, body) {
     const block = rescheduleBlocker(actor, booking);
     if (block) return err(block, 403);
+
+    // patients may only move the date / time (slot). Status, payment, fee, doctor, service and mode stay as booked.
+    if (actor.role === "User") {
+        const sent = Object.keys(body || {}).filter((k) => USER_LOCKED_FIELDS.includes(k));
+        if (sent.length) return err(`You can't change ${sent.join(", ")} when rescheduling. Only the date and slot can be changed.`, 403);
+        if (body.mode && body.mode !== booking.mode) return err("The consultation mode can't be changed when rescheduling. Please contact the clinic.", 403);
+    }
 
     let doctorId = S.idStr(booking.doctor);
     if (["Admin", "SubAdmin", "Clinic"].includes(actor.role) && S.isId(body.doctor_id)) doctorId = String(body.doctor_id);
@@ -187,7 +208,8 @@ async function rescheduleAppointment(actor, booking, body) {
             $set: {
                 doctor: doctor._id, clinic: t.clinic, mode, booking_date: t.info.day, start_at, end_at,
                 duration: t.endMin - t.startMin, booked_slot: r.block._id, is_rescheduled: true,
-                ...(booking.status === "pending" && booking.payment_status !== "Pending" ? { status: "booked" } : {}),
+                // staff moving a paid-but-pending booking confirms it; a patient's reschedule never changes status
+                ...(actor.role !== "User" && booking.status === "pending" && booking.payment_status !== "Pending" ? { status: "booked" } : {}),
             },
             $inc: { reschedule_count: 1 },
             $push: { reschedule_history: entry },
@@ -202,4 +224,4 @@ async function rescheduleAppointment(actor, booking, body) {
     return { booking: updated };
 }
 
-module.exports = { MODES, CLOSED, USER_RESCHEDULE_HOURS, createAppointment, rescheduleAppointment, rescheduleBlocker, resolvePatient };
+module.exports = { USER_LOCKED_FIELDS, isPaid, MODES, CLOSED, USER_RESCHEDULE_HOURS, createAppointment, rescheduleAppointment, rescheduleBlocker, resolvePatient };

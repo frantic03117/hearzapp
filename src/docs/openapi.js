@@ -333,7 +333,7 @@ add("/booking", "get", op(T_BOOK, "List bookings", {
     ],
 }));
 add("/booking/update", "put", op(T_BOOK, "Reschedule a booking", {
-    description: "Patients may reschedule only until 24 hours before the appointment (403 after that) and must pick a slot. Staff may use a custom time, another clinic of the doctor, or (Admin/Clinic) another doctor. Every move sets is_rescheduled, increments reschedule_count and adds to reschedule_history.",
+    description: "Patients may reschedule only their own **paid** bookings (payment_status Success), only until 24 hours before the appointment (403 otherwise), and must pick a slot. Staff may use a custom time, another clinic of the doctor, or (Admin/Clinic) another doctor. Every move sets is_rescheduled, increments reschedule_count and adds to reschedule_history.",
     body: body({
         booking_id: ID, booking_date: d(DATE, "New date (or `date`)"), date: DATE,
         ...SLOT_TIME_CHOICE,
