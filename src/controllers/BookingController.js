@@ -43,6 +43,7 @@ exports.create_manual_booking = async (req, res) => {
         if (out.error) return res.status(out.status || 400).json({ success: 0, message: out.error, data: null });
         const data = await Booking.findById(out.booking._id).populate([
             { path: "user", select: "custom_request_id name mobile" }, { path: "doctor", select: "name" }, { path: "clinic", select: "name" },
+            { path: "service", select: "title slug type media_value file short_description" },
         ]).lean();
         return res.json({ success: 1, message: "Appointment created", data });
     } catch (err) {
@@ -117,6 +118,8 @@ exports.get_booking = async (req, res) => {
         { path: "reschedule_history.by", select: "name role" },
         { path: "reschedule_history.from_clinic", select: "name" },
         { path: "reschedule_history.to_clinic", select: "name" },
+        // the booked service (a Setting, e.g. "Hearing test", "ENT consultation")
+        { path: "service", select: "title slug type media_value file short_description" },
         ]).sort({ booking_date: -1 }).skip(skip).limit(perPage).lean();
         bookings = bookings.map(booking => ({
             ...booking,
@@ -174,7 +177,7 @@ exports.update_booking = async (req, res) => {
 
         const out = await rescheduleAppointment(req.user, findbooking, req.body);
         if (out.error) return res.status(out.status || 400).json({ success: 0, message: out.error, data: [] });
-        const data = await Booking.findById(out.booking._id).populate('booked_slot').lean();
+        const data = await Booking.findById(out.booking._id).populate(['booked_slot', { path: "service", select: "title slug type media_value file short_description" }]).lean();
         return res.json({ success: 1, message: "Appointment rescheduled", data });
     } catch (err) {
         console.error(err);
