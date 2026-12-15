@@ -4,7 +4,8 @@ require('./src/utils/asyncErrors'); // async controller errors -> error handler
 const express = require('express')
 const app = express();
 const swaggerUi = require("swagger-ui-express");
-const swaggerDocument = require("./swagger-output.json");
+// hand-written OpenAPI spec with every endpoint and its required / optional fields
+const swaggerDocument = require("./src/docs/openapi");
 const mongoose = require('mongoose');
 const path = require('path');
 const https = require('https');
@@ -62,7 +63,11 @@ app.use(mongoSanitize);
 
 // Swagger only outside production (or when explicitly enabled)
 if (process.env.NODE_ENV !== 'production' || process.env.ENABLE_SWAGGER === 'true') {
-    app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerDocument));
+    app.get("/api-docs.json", (req, res) => res.json(swaggerDocument));
+    app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerDocument, {
+        customSiteTitle: "SoftHear API",
+        swaggerOptions: { persistAuthorization: true, docExpansion: "none", filter: true, tryItOutEnabled: true },
+    }));
 }
 
 app.use(express.static(path.join(__dirname, 'public')));

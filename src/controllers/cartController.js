@@ -39,19 +39,24 @@ exports.addToCart = async (req, res) => {
 
 exports.getCartItems = async (req, res) => {
     try {
-        const { page = 1, perPage = 10, cart_status, user, is_ordered } = req.body;
+        // filters can come as query string (GET) or, for older app builds, in the body
+        const src = { ...(req.body || {}), ...req.query };
+        const { cart_status, user, is_ordered } = src;
+        const page = Math.max(parseInt(src.page, 10) || 1, 1);
+        const perPage = Math.min(Math.max(parseInt(src.perPage, 10) || 10, 1), 100);
         const fdata = {}
-        if (req.user.role == "User") {
+        if (cart_status) {
+            fdata['cart_status'] = String(cart_status)
+        }
+        if (user && ["Admin", "SubAdmin", "Employee"].includes(req.user.role)) {
+            fdata['user'] = String(user)
+        }
+        // everybody else only ever sees their own cart
+        if (!["Admin", "SubAdmin", "Employee"].includes(req.user.role)) {
             fdata['user'] = req.user._id
         }
-        if (cart_status) {
-            fdata['cart_status'] = cart_status
-        }
-        if (user) {
-            fdata['user'] = user
-        }
         if (is_ordered) {
-            fdata['is_ordered'] = is_ordered
+            fdata['is_ordered'] = String(is_ordered)
         }
         const skip = (page - 1) * perPage;
         const totalDocs = await Cart.countDocuments(fdata);
@@ -60,7 +65,8 @@ exports.getCartItems = async (req, res) => {
         const cartItems = await Cart.find(fdata).sort({ createdAt: -1 }).skip(skip).limit(perPage).lean();
         const enrichedCartItems = await Promise.all(cartItems.map(async (item) => {
             const product = await Product.findById(item.product).lean();
-            const variant = product.variants.find(v => v._id.toString() === item.variant.toString());
+            if (!product) return { ...item, product: null };
+            const variant = product.variants.find(v => v._id.toString() === String(item.variant));
             return {
                 ...item,
                 product: {
@@ -81,18 +87,18 @@ exports.updateCartItem = async (req, res) => {
     try {
         const { id } = req.params;
         const { quantity } = req.body;
+        const cartItem = await Cart.findOne({ _id: id, user: req.user._id });
+        if (!cartItem) return res.status(404).json({ success: 0, message: "Cart item not found", data: null });
         if (quantity > 0) {
-            const cartItem = await Cart.findOne({ _id: id });
             if (cartItem.is_ordered != "Pending") {
                 return res.json({ success: 0, message: "Please enter valid cart id" });
             }
-            if (!cartItem) return res.status(404).json({ message: "Cart item not found" });
             cartItem.quantity = quantity;
             cartItem.is_ordered = "Pending";
             await cartItem.save();
             return res.status(200).json({ data: cartItem, success: 1, message: "Cart updated" });
         } else {
-            await Cart.deleteOne({ _id: id });
+            await Cart.deleteOne({ _id: cartItem._id });
             return res.status(200).json({ data: null, success: 1, message: "Cart deleted" });
         }
     } catch (err) {
@@ -103,9 +109,11 @@ exports.updateCartItem = async (req, res) => {
 // Remove item from cart
 exports.removeFromCart = async (req, res) => {
     try {
-        const { cartItemId } = req.params;
-        await Cart.findByIdAndDelete(cartItemId);
-        res.status(200).json({ message: "Item removed from cart" });
+        // route is PUT /cart/delete/:id  (the old code read a non-existent :cartItemId, so nothing was ever deleted)
+        const { id } = req.params;
+        const removed = await Cart.findOneAndDelete({ _id: id, user: req.user._id });
+        if (!removed) return res.status(404).json({ success: 0, message: "Cart item not found", data: null });
+        res.status(200).json({ success: 1, message: "Item removed from cart", data: null });
     } catch (err) {
         res.status(500).json({ message: err.message });
     }
