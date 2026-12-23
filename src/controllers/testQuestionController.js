@@ -135,7 +135,33 @@ exports.deleteTestQuestion = async (req, res) => {
         return res.status(500).json({ success: 0, message: "Internal server error", data: null });
     }
 };
-// const FILTER_TEST_ID = "68d27b4b8d7d13e9544f6d10"; // product-suggestion filter questions
+/**
+ * GET /user/sessions?user_id=  – test sessions of a user (users: their own; doctors: their patients only)
+ */
+exports.user_sessions = async (req, res) => {
+    try {
+        let userId = req.query.user_id ? String(req.query.user_id) : null;
+        if (req.user.role === "User") userId = req.user._id; // users only see their own sessions
+        if (req.user.role === "Doctor") {
+            const Booking = require("../models/Booking");
+            const isMyPatient = userId && await Booking.exists({ doctor: req.user._id, user: userId });
+            if (!isMyPatient) return res.status(403).json({ success: 0, message: "Not your patient", data: [] });
+        }
+        if (!userId) return res.status(400).json({ success: 0, message: "user_id is required", data: [] });
+        const sessions = await UserTest.find({ user: userId }).sort({ createdAt: -1 });
+        return res.status(200).json({
+            success: 1,
+            message: "List of user test sessions",
+            data: sessions
+        });
+    }
+    catch (err) {
+        console.error("user_sessions ERROR:", err);
+        return res.status(500).json({ success: 0, message: "Server error" });
+    }
+};
+
+const FILTER_TEST_ID = "68d27b4b8d7d13e9544f6d10"; // product-suggestion filter questions
 const WANTED_FILTER_KEYS = ["ha_style", "noiseCancellation", "price_range", "technology_level", "wind_noise"];
 const FILTER_TITLES = { price_range: "Price range", ha_style: "Hearing Aid Style", noiseCancellation: "Noise Cancellation" };
 

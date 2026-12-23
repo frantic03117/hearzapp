@@ -109,12 +109,6 @@ const schema = new Schema({
         default: undefined,
         index: true
     },
-    mode: {
-        type: [String]
-    },
-    languages: {
-        type: [String]
-    },
     online_fee: {
         type: Number
     },
@@ -226,4 +220,4 @@ schema.set('toJSON', {
     }
 });
 
-module.exports = new model('User', schema);
+module.exports = new model('User', schema);

@@ -43,7 +43,7 @@ const updatefaq = async (req, res) => {
         await faq.save();
         return res.json({ data: [], errors: [], success: 1, message: "faq updated successfully." });
     } else {
-        return res.json({ data: [], errors: errors, success: 0, message: "Invalid faq id" });
+        return res.status(404).json({ data: [], errors: [], success: 0, message: "Invalid faq id" });
     }
 }
-module.exports = { _create, getAll, destroy, updatefaq }
+module.exports = { _create, getAll, destroy, updatefaq }

@@ -30,9 +30,9 @@ const schema = new Schema({
     },
     doctor: {
         type: Schema.Types.ObjectId,
-        ref: User,
+        ref: "User",
         default: null
     }
 }, { timestamps: true });
 
-module.exports = new model('Clinic', schema);
+module.exports = new model('Clinic', schema);

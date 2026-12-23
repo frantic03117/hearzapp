@@ -17,7 +17,7 @@ const handleError = (res, error, status = 400) => {
 exports.createVoucher = async (req, res) => {
     try {
         if (req.user.role != "Admin") {
-            return resstatus(400).json({ success: 0 });
+            return res.status(403).json({ success: 0, message: "Only admin can manage vouchers" });
         }
         const { code, uses_count_per_user, discount_type, discount, discount_max_cap, valid_from, valid_to, therapist } = req.body;
 
@@ -80,7 +80,7 @@ exports.getVoucher = async (req, res) => {
 exports.updateVoucher = async (req, res) => {
     try {
         if (req.user.role != "Admin") {
-            return resstatus(400).json({ success: 0 });
+            return res.status(403).json({ success: 0, message: "Only admin can manage vouchers" });
         }
         if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
             return res.status(400).json({ success: 0, message: "Invalid ID" });
@@ -226,4 +226,4 @@ exports.applyVoucher = async (req, res) => {
         console.error("Apply voucher error:", error);
         return res.status(500).json({ success: 0, message: "Server error", error });
     }
-};
+};
