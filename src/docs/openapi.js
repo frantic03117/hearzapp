@@ -178,9 +178,16 @@ add("/user/delete/{id}", "delete", op(T_USER, "Delete (soft) an account", { auth
 add("/user/hearing-medical-report", "get", op(T_USER, "List my uploaded hearing reports", {
     params: [q("user", ID, "Admin only: whose reports")],
 }));
-add("/user/hearing-medical-report", "post", op(T_USER, "Upload an outside hearing report (PDF)", {
-    body: body({ session_id: d(ID, "Test session"), hl_degree: d(NUM, "Hearing loss degree (dB)"), description: STR }, ["session_id", "hl_degree", "file"],
-        { multipart: true, files: { file: "PDF report" } }),
+add("/user/hearing-medical-report", "post", op(T_USER, "Upload an outside hearing report (PDF) with the RT / LT values", {
+    description: "Send the hearing level of each ear read from the report. At least one of right_ear_db, left_ear_db or hl_degree is required; without hl_degree it is the average of the ears.",
+    body: body({
+        session_id: d(ID, "Test session"),
+        right_ear_db: d(NUM, "Right ear (RT) dB HL, -10 to 120", { minimum: -10, maximum: 120, example: 45 }),
+        left_ear_db: d(NUM, "Left ear (LT) dB HL, -10 to 120", { minimum: -10, maximum: 120, example: 50 }),
+        hl_degree: d(NUM, "Overall hearing loss (dB HL). Optional when an ear value is sent"),
+        description: STR,
+        user: d(ID, "Admin only: upload for this user"),
+    }, ["session_id", "file"], { multipart: true, files: { file: "PDF report" } }),
 }));
 add("/user/deletePrescription/{id}", "delete", op(T_USER, "Delete one of my uploaded reports", { params: [p("id")] }));
 add("/user/start-test", "get", op(T_USER, "Start a new hearing-test session", { description: "Returns the new session." }));
@@ -191,7 +198,10 @@ add("/user/group-difficulty", "post", op(T_USER, "Save the hearing-difficulty gr
 add("/user/group-difficulty", "get", op(T_USER, "Get saved group / difficulty answers", {
     params: [q("user", ID), q("group", ID), q("difficulty", ID)],
 }));
-add("/user/ear-medical-report", "get", op(T_USER, "Hearing report for a session", { params: [qr("session_id", ID)] }));
+add("/user/ear-medical-report", "get", op(T_USER, "Hearing report for a session", {
+    description: "`hhie` = HHIE questionnaire result: { score, max, answered, total_questions, complete, version (HHIE-S 10 questions / HHIE 25), category: No handicap | Mild | Moderate | Severe, label } (null when not answered). HHIE-S bands: 0-8 none, 10-16 mild, 18-24 moderate, 26-40 severe; HHIE: 0-16, 18-30, 32-42, 44-100. Answers score No 0, Sometimes 2, Yes 4. Per-ear level = average of 500 / 1000 / 2000 Hz from the in-app test (all tested frequencies if those are missing); if the ear wasn't tested, the RT / LT values of an uploaded report. `hearingSource` says which (pta_test, uploaded_report, mixed, none); `separate_category.leftEar.available` / `rightEar.available` are false when there is no data (averageDecibal is then 0).",
+    params: [qr("session_id", ID)],
+}));
 add("/user/filter-selection", "post", op(T_USER, "Save a product-suggestion filter answer", {
     body: body({ session_id: ID, key_name: d(STR, "Form key"), value: d(STR, "Selected value (or id)") }, ["key_name", "value"]),
 }));
@@ -432,7 +442,7 @@ add("/ear-test/ear-update/{id}", "put", op(T_TEST, "Save one ear's results", {
     params: [p("id")],
     body: body({
         session_id: ID, ear: en("left_ear", "right_ear"),
-        eardata: d(arr({ type: "object", required: ["frequency", "decibal"], properties: { frequency: d(NUM, "Hz", { example: 1000 }), decibal: d(NUM, "dB HL", { example: 25 }) } }), "Non-empty"),
+        eardata: d(arr({ type: "object", required: ["frequency", "decibal"], properties: { frequency: d(NUM, "Hz: 125, 250, 500, 750, 1000, 1500, 2000, 3000, 4000, 6000, 8000 (kHz values like 0.5 or 6 are converted)", { example: 1000 }), decibal: d(NUM, "dB HL, -10 to 120", { example: 25 }) } }), "Non-empty. A frequency sent again replaces its old value"),
     }, ["session_id", "ear", "eardata"]),
 }));
 add("/test-attempt", "post", op(T_TEST, "Save / update a questionnaire answer", {
@@ -443,7 +453,15 @@ add("/test-attempt", "get", op(T_TEST, "List questionnaire answers", {
     params: [q("id", ID), q("user", ID), q("question", ID), q("test_name", ID), q("sortBy"), q("sortOrder", en("asc", "desc")), ...PAGE],
 }));
 add("/test-attempt/{id}", "delete", op(T_TEST, "Delete an answer", { params: [p("id")] }));
-add("/test-question", "get", op(T_TEST, "Test questions", {
+const RESP_Q = [q("keyword", STR, "Patient name / mobile / patient ID, or session code"), q("user", ID), q("test_name", ID, "Only sessions with answers to this questionnaire"), q("from", DATE), q("to", DATE)];
+add("/test-attempt/responses", "get", op(T_TEST, "Questionnaire responses grouped by test session (admin)", {
+    auth: STAFF, description: "Sessions with at least one answer, ear test or uploaded report, newest first. Each row: patient, questionnaires answered (with counts), HHIE, lifestyle group, hearing test / report flags.",
+    params: [...RESP_Q, ...PAGE],
+}));
+add("/test-attempt/responses/tests", "get", op(T_TEST, "Questionnaires that have answers (for filters)", { auth: STAFF }));
+add("/test-attempt/responses/export", "get", op(T_TEST, "Export every answer (Excel, one row per answer)", { auth: STAFF, params: RESP_Q, responses: XLSX_RESPONSE }));
+add("/test-attempt/responses/{id}", "get", op(T_TEST, "One session: all questions + answers per questionnaire, HHIE, hearing level, lifestyle group, product filters, suggestion answers, uploaded reports", { auth: STAFF, params: [p("id", "Test session id")] }));
+add("/test-question", "get", op(T_TEST, "Test questions (cached 5 min, cleared on any question / setting / form-key change)", {
     auth: false, params: [q("id", ID), q("test_name", ID), q("test_for", en("All", "Adult", "Children")), q("keyword"), ...PAGE_OPTIONAL],
 }));
 const TQ_BODY = body({
@@ -455,7 +473,10 @@ add("/test-question", "post", op(T_TEST, "Create a test question", { auth: ADMIN
 add("/test-question/update/{id}", "put", op(T_TEST, "Update a test question", { auth: ADMIN, params: [p("id")], body: TQ_BODY }));
 add("/test-question/delete/{id}", "delete", op(T_TEST, "Delete a test question", { auth: ADMIN, params: [p("id")] }));
 add("/test-question/show/{id}", "get", op(T_TEST, "One test question", { auth: false, params: [p("id")] }));
-add("/test-question/filter", "get", op(T_TEST, "Product-suggestion filter questions", { auth: false, params: [qr("session_id", ID)] }));
+add("/test-question/filter", "get", op(T_TEST, "Product-suggestion filter questions", {
+    auth: false, description: "With session_id: refreshes the session's report filters (saved only when changed) and returns the user's selections plus `hhie`. Cached 5 minutes; edits to questions / settings show at once.",
+    params: [q("session_id", ID)],
+}));
 
 /* ---------- Suggestion questions */
 const T_SUG = "Suggestion questions";
@@ -469,7 +490,8 @@ add("/suggestion", "post", op(T_SUG, "Create a suggestion question", { auth: STA
 add("/suggestion/update/{id}", "put", op(T_SUG, "Update a suggestion question", { auth: STAFF, params: [p("id")], body: SQ_BODY }));
 add("/suggestion/delete/{id}", "delete", op(T_SUG, "Delete a suggestion question", { auth: STAFF, params: [p("id")] }));
 add("/suggestion/attempt", "post", op(T_SUG, "Answer a suggestion question (returns the next question)", {
-    body: body({ question: ID, answer: d({}, "Selected value(s)") }, ["question", "answer"]),
+    description: "Every answer is kept (one per user + question + session). Answering the same question again replaces that answer.",
+    body: body({ question: ID, answer: d({}, "Selected value(s)"), session_id: d(ID, "Test session, to show the answer with that session") }, ["question", "answer"]),
 }));
 add("/suggestion/attempt", "get", op(T_SUG, "My suggestion answers", { params: [q("question", ID), q("user", ID)] }));
 

@@ -9,4 +9,7 @@ const schema = new Schema({
         type: Number
     }
 }, { timestamps: true });
-module.exports = new model('VariantKey', schema);
+const { invalidateOnWrite } = require("../utils/memoCache");
+invalidateOnWrite(schema, "questions");
+
+module.exports = new model('VariantKey', schema);

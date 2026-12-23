@@ -22,4 +22,9 @@ const schema = new Schema({
     },
     options: [oschema],
 }, { timestamps: true });
-module.exports = new model('TestQuestion', schema);
+const { invalidateOnWrite } = require("../utils/memoCache");
+schema.index({ test_name: 1, createdAt: 1 });
+schema.index({ option_key: 1 });
+invalidateOnWrite(schema, "questions"); // question lists are cached
+
+module.exports = new model('TestQuestion', schema);

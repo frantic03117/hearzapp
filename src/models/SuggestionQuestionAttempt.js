@@ -4,7 +4,18 @@ const schema = new Schema({
     user: {
         type: Schema.Types.ObjectId,
         ref: "User",
-        defult: null
+        default: null,
+        index: true
+    },
+    session_id: {
+        type: Schema.Types.ObjectId,
+        ref: "UserTest",
+        default: null
+    },
+    // copy of the question text at answer time
+    question_text: {
+        type: String,
+        default: null
     },
     question: {
         type: Schema.Types.ObjectId,
@@ -14,4 +25,5 @@ const schema = new Schema({
         type: Schema.Types.Mixed,
     }
 }, { timestamps: true });
-module.exports = new model('SuggestionQuestionAttempt', schema);
+schema.index({ user: 1, question: 1, session_id: 1 });
+module.exports = new model('SuggestionQuestionAttempt', schema);

@@ -1,3 +1,4 @@
+const { normFreq, validDb, mergePoints } = require("../services/audiology");
 const MedicalTest = require("../models/MedicalTest");
 const User = require("../models/User");
 
@@ -67,11 +68,12 @@ exports.updateEarTest = async (req, res) => {
     }
 
     // Optional: Validate structure of each eardata item
+    // numbers or numeric strings; kHz (0.5, 6) is converted to Hz; dB HL must be -10..120
     const invalidItem = eardata.find(item =>
-        typeof item.frequency !== 'number' || typeof item.decibal !== 'number'
+        !Number.isFinite(normFreq(item?.frequency)) || !Number.isFinite(validDb(item?.decibal)) || validDb(item?.decibal) === null
     );
     if (invalidItem) {
-        return res.json({ success: 0, message: "Each item in eardata must have numeric frequency and decibal", data: [] });
+        return res.status(400).json({ success: 0, message: "Each item in eardata needs a frequency (Hz) and decibal between -10 and 120 dB HL", data: [] });
     }
 
     try {
@@ -80,8 +82,8 @@ exports.updateEarTest = async (req, res) => {
             return res.json({ success: 0, message: "MedicalTest not found", data: [] });
         }
 
-        const edata = findtst[ear] || [];
-        const ndata = [...edata, ...eardata];
+        // a re-tested frequency replaces the old value instead of being added twice
+        const ndata = mergePoints(findtst[ear] || [], eardata);
 
         await MedicalTest.findByIdAndUpdate(id, { $set: { [ear]: ndata } })
 

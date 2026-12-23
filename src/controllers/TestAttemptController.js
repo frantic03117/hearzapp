@@ -1,3 +1,4 @@
+const { computeReport, saveFilters, answerScore } = require("../services/testReport");
 const TestQuestion = require("../models/TestQuestion");
 const TestAttempt = require("../models/TestAttempt");
 const GroupQuestionAttempts = require("../models/GroupQuestionAttempts");
@@ -9,55 +10,44 @@ const Setting = require("../models/Setting");
 exports.createOrUpdateAttempt = async (req, res) => {
     try {
         const { session_id, test_name, question, selectedOption } = req.body;
-        if (!session_id) {
-            return res.status(500).json({ success: 0, message: "Session is required" })
+        if (!session_id || !mongoose.isValidObjectId(session_id)) {
+            return res.status(400).json({ success: 0, message: "Session is required" })
         }
-        const user = req.user.role == "Admin" ? req.body.user : req.user._id;
-        if (!user) {
-            return res.status(403).json({ success: 0, message: "Unauthorized" })
-        }
+        const user = ["Admin", "SubAdmin"].includes(req.user.role) && req.body.user ? req.body.user : req.user._id;
         if (!test_name) return res.status(400).json({ data: null, success: 0, message: "test_name is required" });
-        if (!question) return res.status(400).json({ data: null, success: 0, message: "question is required" });
-        const q = await TestQuestion.findById(question);
-        if (!q) {
-            return res.status(400).json({ error: "Question not found" });
+        if (!question || !mongoose.isValidObjectId(question)) return res.status(400).json({ data: null, success: 0, message: "question is required" });
+        if (!selectedOption) return res.status(400).json({ success: 0, message: "Selected Option is required" });
+        const q = await TestQuestion.findById(question).populate("option_key", "key").populate("test_name", "title").lean();
+        if (!q) return res.status(400).json({ success: 0, message: "Question not found" });
+        if (String(q.test_name?._id ?? q.test_name) !== String(test_name)) {
+            return res.status(400).json({ success: 0, message: "Question does not belong to this test_name" });
         }
-        if (q.test_name.toString() !== test_name) {
-            return res.status(400).json({ error: "Question does not belong to this test_name" });
+        // the answer: one of the question's own options, or (form-key questions) a setting id / value
+        let answerText = (q.options || []).find((o) => String(o._id) === String(selectedOption))?.option;
+        if (answerText === undefined && q.option_key?.key) {
+            const st = await Setting.findOne({
+                type: q.option_key.key,
+                $or: [...(mongoose.isValidObjectId(selectedOption) ? [{ _id: selectedOption }] : []), { media_value: String(selectedOption) }, { title: String(selectedOption) }],
+            }).select("media_value title").lean();
+            answerText = st ? (st.media_value ?? st.title) : undefined;
         }
-        if (!selectedOption) {
-            return res.status(400).json({ error: "Selected Option is required" });
-        }
-        const findoption = q.options.find(obj => obj._id.toString() == selectedOption.toString());
-        const answerText = findoption.option;
-        const questionmarks = { "No": 0, "Sometimes": 2, "Yes": 4 }
-        let attempt = await TestAttempt.findOne({ session_id, test_name, user, question });
-        if (attempt) {
-            attempt.selectedOption = selectedOption || attempt.selectedOption;
-            attempt.answerText = answerText || attempt.answerText;
-            attempt.isCorrect = null;
-            attempt.score = questionmarks[answerText];
-            await attempt.save();
-            return res.status(200).json({ message: "Answer updated", data: attempt, success: 1 });
-        }
-        attempt = new TestAttempt({
-            session_id,
-            test_name,
-            user,
-            question,
-            selectedOption,
-            answerText,
-            score: questionmarks[answerText]
-        });
+        if (answerText === undefined) return res.status(400).json({ success: 0, message: "Selected option is not an option of this question" });
+        // HHIE scoring: No = 0, Sometimes = 2, Yes = 4
+        const score = answerScore(answerText) ?? 0;
 
-        await attempt.save();
-        res.status(201).json({ message: "Answer saved", data: attempt, success: 1 });
-
+        const attempt = await TestAttempt.findOneAndUpdate(
+            { session_id, test_name, user, question },
+            { $set: { selectedOption: mongoose.isValidObjectId(selectedOption) ? selectedOption : null, answerText, isCorrect: null, score, question_text: q.question, test_title: q.test_name?.title ?? null } },
+            { new: true, upsert: true, setDefaultsOnInsert: true, includeResultMetadata: true },
+        );
+        const created = !attempt.lastErrorObject?.updatedExisting;
+        return res.status(created ? 201 : 200).json({ message: created ? "Answer saved" : "Answer updated", data: attempt.value, success: 1 });
     } catch (err) {
-        res.status(400).json({ error: err.message });
+        console.error(err);
+        res.status(500).json({ success: 0, message: "Server error" });
     }
 };
-// Get all attempts
+
 exports.getAttempts = async (req, res) => {
     try {
         const {
@@ -78,6 +68,13 @@ exports.getAttempts = async (req, res) => {
         if (question) filter.question = question;
         if (user) filter.user = String(user);
         if (req.user.role === "User") filter.user = req.user._id; // users only see their own attempts
+        if (req.user.role === "Doctor") {
+            // doctors: only their own patients
+            const Booking = require("../models/Booking");
+            if (!filter.user || !(await Booking.exists({ doctor: req.user._id, user: filter.user }))) {
+                return res.status(403).json({ success: 0, message: "Choose one of your patients", data: [] });
+            }
+        }
 
         // Build sorting object
         let sort = {};
@@ -222,205 +219,37 @@ exports.fetch_group_question_answer = async (req, res) => {
     }
 }
 
+/**
+ * GET /user/ear-medical-report?session_id=
+ * HHIE score + severity, hearing level per ear, hearing-aid category and lifestyle filters.
+ * The filters are saved on the session (only when they changed).
+ */
 exports.get_test_report = async (req, res) => {
     try {
-        const user_id = req.user._id;
         const { session_id } = req.query;
-
-        if (!session_id) {
-            return res.status(400).json({ success: 0, message: "session_id is required" });
-        }
-
-        const sessionObjectId = mongoose.isValidObjectId(session_id)
-            ? new mongoose.Types.ObjectId(session_id)
-            : session_id;
-
-        // --- 1️⃣ Handicap Score ---
-        const handicapScoreResult = await TestAttempt.aggregate([
-            { $match: { session_id: sessionObjectId } },
-            { $group: { _id: null, totalScore: { $sum: "$score" } } },
-        ]);
-        const handicapScore = handicapScoreResult[0]?.totalScore || 0;
-
-        // --- 2️⃣ Get Group (with populated LifestyleGroup info) ---
-        const groupAttempt = await GroupQuestionAttempts.findOne({
-            user: user_id,
-            session_id,
-        }).populate("group"); // assuming "group" ref: "LifeStyleGroup"
-
-        const groupDoc = groupAttempt?.group;
-        console.log(groupAttempt)
-        // if (!groupDoc) {
-        //     return res.status(400).json({ success: 0, message: "Group not found for this session" });
-        // }
-        let groupNumber = groupDoc?.media_value;
-        // Extract group number (from title like "GROUP 1", "GROUP 2")
-        // if (groupDoc) {
-        //     const match = groupDoc.title?.match(/GROUP\s*[-]?\s*(\d)/i);
-        //     groupNumber = match ? Number(match[1]) : null;
-        // }
-
-
-        // --- 3️⃣ Compute Average Decibel ---
-        const result = await MedicalTest.aggregate([
-            { $match: { session_id: sessionObjectId } },
-            { $project: { combinedEars: { $concatArrays: ["$left_ear", "$right_ear"] } } },
-            { $unwind: "$combinedEars" },
-            { $match: { "combinedEars.frequency": { $in: [500, 1000, 2000] } } },
-            { $group: { _id: null, averageDecibal: { $avg: "$combinedEars.decibal" } } },
-        ]);
-        const averageDecibal = result[0]?.averageDecibal || 0;
-
-        // --- 4️⃣ Compute Left & Right Ear Separately ---
-        const separate_result = await MedicalTest.aggregate([
-            { $match: { session_id: sessionObjectId } },
-            {
-                $project: {
-                    ears: {
-                        $concatArrays: [
-                            {
-                                $map: {
-                                    input: "$left_ear",
-                                    as: "e",
-                                    in: { ear: "left", frequency: "$$e.frequency", decibal: "$$e.decibal" },
-                                },
-                            },
-                            {
-                                $map: {
-                                    input: "$right_ear",
-                                    as: "e",
-                                    in: { ear: "right", frequency: "$$e.frequency", decibal: "$$e.decibal" },
-                                },
-                            },
-                        ],
-                    },
-                },
-            },
-            { $unwind: "$ears" },
-            { $match: { "ears.frequency": { $in: [500, 1000, 2000] } } },
-            {
-                $group: { _id: "$ears.ear", averageDecibal: { $avg: "$ears.decibal" } },
-            },
-        ]);
-
-        const leftAvg = separate_result.find((r) => r._id === "left")?.averageDecibal || 0;
-        const rightAvg = separate_result.find((r) => r._id === "right")?.averageDecibal || 0;
-
-        // --- 5️⃣ Determine Hearing Category ---
-        const getHearingLossCategory = (avgDb) => {
-            if (avgDb >= 0 && avgDb <= 40)
-                return { degree: "Mild to Moderate", ha_style: ["RIC"], ha_style_suggestion: "RIC with dome" };
-            if (avgDb >= 41 && avgDb <= 55)
-                return { degree: "Moderate to Severe", ha_style: ["RIC"], ha_style_suggestion: "Custom RIC/RIC with mould" };
-            if (avgDb >= 56 && avgDb <= 70)
-                return { degree: "Moderate to Moderately Severe", ha_style: ["BTE"], ha_style_suggestion: "BTE with mould" };
-            if (avgDb >= 71 && avgDb <= 85)
-                return { degree: "Moderate to Severe", ha_style: ["IIC", "CIC", "ITC"], ha_style_suggestion: "IIC/CIC/ITC" };
-            if (avgDb >= 86 && avgDb <= 120)
-                return { degree: "Moderately Severe to Profound", ha_style: ["BTE"], ha_style_suggestion: "UP/SP BTE with mould" };
-            return { degree: "Unknown", ha_style_suggestion: "Not specified" };
-        };
-
-        const hearingCategory = getHearingLossCategory(averageDecibal);
-        const separate_category = {
-            leftEar: { averageDecibal: leftAvg, category: getHearingLossCategory(leftAvg) },
-            rightEar: { averageDecibal: rightAvg, category: getHearingLossCategory(rightAvg) },
-        };
-
-        // --- 6️⃣ Lifestyle Group → Filters Map ---
-        const groupFiltersMap = {
-            1: {
-                technology_level: "Basic",
-                noiseCancellation: "Minimal",
-                price_range: "15000-70000",
-                wind_noise: "Minimal",
-                soft_hear_prescription: "Models",
-            },
-            2: {
-                technology_level: "Advance",
-                noiseCancellation: "Basic",
-                price_range: "71000-150000",
-                wind_noise: "Basic",
-                soft_hear_prescription: "Features",
-            },
-            3: {
-                technology_level: "Premium",
-                noiseCancellation: "Medium",
-                price_range: "151000-260000",
-                wind_noise: "Medium",
-                soft_hear_prescription: "Companies and warranty",
-            },
-            4: {
-                technology_level: "World's Best",
-                noiseCancellation: "Strong",
-                price_range: "261000-450000",
-                wind_noise: "Strong",
-                soft_hear_prescription: "Pictures",
-            },
-        };
-
-        const groupFilters = groupNumber ? groupFiltersMap[groupNumber] || {} : {};
-
-        // --- 7️⃣ Build Filter Array ---
-        const filtersToSave = [
-            { key_name: "degree", key_value: hearingCategory.degree },
-            { key_name: "ha_style", key_value: hearingCategory.ha_style },
-            { key_name: "ha_style_suggestion", key_value: hearingCategory.ha_style_suggestion },
-            { key_name: "average_decibel", key_value: averageDecibal },
-            { key_name: "handicap_score", key_value: handicapScore },
-            { key_name: "lifestyle_group", key_value: groupDoc ? groupDoc.title : "NA" },
-            ...Object.entries(groupFilters).map(([key, value]) => ({
-                key_name: key,
-                key_value: value,
-            })),
-        ];
-
-        // --- 8️⃣ Add min_price / max_price from price_range ---
-        const priceFilter = filtersToSave.find((f) => f.key_name === "price_range");
-        if (priceFilter && typeof priceFilter.key_value === "string" && priceFilter.key_value.includes("-")) {
-            const [minStr, maxStr] = priceFilter.key_value.split("-");
-            const min = parseInt(minStr.trim());
-            const max = parseInt(maxStr.trim());
-            if (!isNaN(min) && !isNaN(max)) {
-                filtersToSave.push({ key_name: "min_price", key_value: min });
-                filtersToSave.push({ key_name: "max_price", key_value: max });
-            }
-        }
-
-        // --- 9️⃣ Save or Update UserTest ---
-        let userTest = await UserTest.findOne({ user: user_id, session_id });
-
-        if (!userTest) {
-            userTest = new UserTest({ user: user_id, session_id, filters: filtersToSave });
-        } else {
-            for (const filter of filtersToSave) {
-                const idx = userTest.filters.findIndex((f) => f.key_name === filter.key_name);
-                if (idx > -1) {
-                    userTest.filters[idx].key_value = filter.key_value;
-                } else {
-                    userTest.filters.push(filter);
-                }
-            }
-        }
-
-        await userTest.save();
-
-        // --- ✅ Response ---
-        res.status(200).json({
+        if (!session_id) return res.status(400).json({ success: 0, message: "session_id is required" });
+        const r = await computeReport(session_id);
+        let saved = await saveFilters(session_id, r.filters, req.user._id);
+        if (!saved) saved = (await UserTest.create({ user: req.user._id, session_id: String(session_id), filters: r.filters })).toObject();
+        return res.status(200).json({
             success: 1,
             data: {
-                handicapScore,
-                averageDecibal,
-                hearingCategory,
-                separate_category,
-                lifestyleGroup: groupDoc ? groupDoc.title : "NA",
-                groupFilters,
-                savedFilters: userTest.filters,
+                handicapScore: r.handicapScore,
+                // HHIE: score, max, answered, total_questions, complete, version, category (No handicap | Mild | Moderate | Severe), label
+                hhie: r.hhie,
+                averageDecibal: r.averageDecibal,
+                // where the hearing levels came from: pta_test | uploaded_report | mixed | none
+                hearingSource: r.hearingSource,
+                hearingCategory: r.hearingCategory,
+                separate_category: r.separate_category,
+                lifestyleGroup: r.lifestyleGroup,
+                groupFilters: r.groupFilters,
+                savedFilters: saved.filters,
             },
         });
     } catch (err) {
         console.error("Error in get_test_report:", err);
-        res.status(500).json({ success: 0, message: err.message });
+        res.status(500).json({ success: 0, message: "Server error" });
     }
 };
 

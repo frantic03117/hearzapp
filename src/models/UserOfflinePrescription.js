@@ -16,9 +16,21 @@ const schema = new Schema({
     description: {
         type: String
     },
+    // overall hearing loss (dB HL)
     hl_degree: {
         type: Number
+    },
+    // typed in from the uploaded report: RT / LT dB HL
+    right_ear_db: {
+        type: Number,
+        default: null
+    },
+    left_ear_db: {
+        type: Number,
+        default: null
     }
 }, { timestamps: true });
 
-module.exports = new model('UserOfflinePrescription', schema);
+schema.index({ session_id: 1, createdAt: -1 });
+
+module.exports = new model('UserOfflinePrescription', schema);

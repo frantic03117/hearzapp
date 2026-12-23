@@ -15,6 +15,7 @@ const PrescriptionCategory = require("../models/PrescriptionCategory");
 const UserOfflinePrescription = require("../models/UserOfflinePrescription");
 const { verifyPassword } = require("../utils/password");
 const { createAppointment, rescheduleAppointment } = require("../services/appointments");
+const { hhieForSessions } = require("../services/testReport");
 const { doctorClinicIds } = require("../services/schedule");
 const { ok, fail, serverError, getPaging, buildPagination, escapeRegex } = require("../utils/response");
 
@@ -352,7 +353,9 @@ exports.patient = async (req, res) => {
             Prescription.find({ doctor: req.user._id, user: id }).populate("category", "title").sort({ createdAt: -1 }).lean(),
         ]);
         if (!patient) return fail(res, "Patient not found", 404);
-        return ok(res, { patient: { ...patient, age: ageOf(patient.dob) }, appointments, hearing_tests, reports, prescriptions }, "Patient details");
+        const hhie = await hhieForSessions(hearing_tests.map((t) => t.session_id).filter(Boolean));
+        const tests = hearing_tests.map((t) => ({ ...t, hhie: hhie.get(String(t.session_id)) || null }));
+        return ok(res, { patient: { ...patient, age: ageOf(patient.dob) }, appointments, hearing_tests: tests, reports, prescriptions }, "Patient details");
     } catch (err) {
         return serverError(res, err);
     }
@@ -392,7 +395,8 @@ exports.hearingTests = async (req, res) => {
             MedicalTest.find(f).populate("user", PATIENT_FIELDS).populate("patient", "name mobile gender dob")
                 .sort({ createdAt: -1 }).skip(skip).limit(perPage).lean(),
         ]);
-        const data = rows.map((t) => ({ ...t, left_summary: pta(t.left_ear), right_summary: pta(t.right_ear) }));
+        const hhie = await hhieForSessions(rows.map((t) => t.session_id).filter(Boolean));
+        const data = rows.map((t) => ({ ...t, left_summary: pta(t.left_ear), right_summary: pta(t.right_ear), hhie: hhie.get(String(t.session_id)) || null }));
         return ok(res, data, "Hearing tests", { pagination: buildPagination(page, perPage, totalDocs) });
     } catch (err) {
         return serverError(res, err);
@@ -406,7 +410,8 @@ exports.hearingTest = async (req, res) => {
         const ids = await myPatientIds(req.user._id);
         const t = await MedicalTest.findOne({ _id: id, user: { $in: ids } }).populate("user", PATIENT_FIELDS).populate("patient", "name mobile gender dob").lean();
         if (!t) return fail(res, "Hearing test not found", 404);
-        return ok(res, { ...t, left_summary: pta(t.left_ear), right_summary: pta(t.right_ear) }, "Hearing test");
+        const hhie = t.session_id ? (await hhieForSessions([t.session_id])).get(String(t.session_id)) : null;
+        return ok(res, { ...t, left_summary: pta(t.left_ear), right_summary: pta(t.right_ear), hhie: hhie || null }, "Hearing test");
     } catch (err) {
         return serverError(res, err);
     }
@@ -416,7 +421,9 @@ exports.exportHearingTests = async (req, res) => {
     try {
         const f = await testQuery(req);
         const rows = await MedicalTest.find(f).populate("user", PATIENT_FIELDS).sort({ createdAt: -1 }).limit(10000).lean();
-        const freqs = [250, 500, 1000, 2000, 4000, 8000];
+        const freqs = [250, 500, 1000, 2000, 4000, 6000, 8000];
+        const hhie = await hhieForSessions(rows.map((t) => t.session_id).filter(Boolean));
+        const hz = (f) => (Number(f) > 0 && Number(f) <= 20 ? Math.round(Number(f) * 1000) : Number(f));
         return sendXlsx(res, rows.map((t, i) => {
             const L = pta(t.left_ear), R = pta(t.right_ear);
             const row = {
@@ -431,10 +438,12 @@ exports.exportHearingTests = async (req, res) => {
                 "Left Grade": L.grade,
                 "Right PTA (dB)": R.pta ?? "",
                 "Right Grade": R.grade,
+                "HHIE Score": hhie.get(String(t.session_id)) ? `${hhie.get(String(t.session_id)).score}/${hhie.get(String(t.session_id)).max}` : "",
+                "HHIE Category": hhie.get(String(t.session_id))?.category || "",
             };
-            freqs.forEach((hz) => {
-                row[`L ${hz}Hz`] = t.left_ear?.find((e) => Number(e.frequency) === hz)?.decibal ?? "";
-                row[`R ${hz}Hz`] = t.right_ear?.find((e) => Number(e.frequency) === hz)?.decibal ?? "";
+            freqs.forEach((f0) => {
+                row[`L ${f0}Hz`] = t.left_ear?.find((e) => hz(e.frequency) === f0)?.decibal ?? "";
+                row[`R ${f0}Hz`] = t.right_ear?.find((e) => hz(e.frequency) === f0)?.decibal ?? "";
             });
             return row;
         }), "Hearing Tests", "hearing-tests");

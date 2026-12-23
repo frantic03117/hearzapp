@@ -37,4 +37,6 @@ const schema = new Schema({
         default: "Pending"
     }
 }, { timestamps: true });
-module.exports = new model('MedicalTest', schema);
+schema.index({ session_id: 1, createdAt: 1 });
+
+module.exports = new model('MedicalTest', schema);

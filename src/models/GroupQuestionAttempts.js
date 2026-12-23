@@ -23,4 +23,6 @@ const schema = new Schema({
 }, { timestamps: true });
 
 
-module.exports = new model('GroupQuestionAttempts', schema);
+schema.index({ session_id: 1, updatedAt: -1 });
+
+module.exports = new model('GroupQuestionAttempts', schema);

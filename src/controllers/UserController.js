@@ -1,3 +1,4 @@
+const { validDb } = require("../services/audiology");
 const User = require("../models/User");
 const OtpModel = require("../models/Otp");
 const DoctorSpecialization = require("../models/DoctorSpecialization");
@@ -846,49 +847,51 @@ exports.delete_user = async (req, res) => {
         return res.status(500).json({ success: 0, message: "Internal server error" });
     }
 };
+/**
+ * POST /user/hearing-medical-report  (multipart: file + fields)
+ * right_ear_db / left_ear_db: hearing level read from the report (dB HL, -10..120).
+ * hl_degree: overall level – optional when an ear value is given (then the average of the ears).
+ */
 exports.uploadPrescription = async (req, res) => {
     try {
-        const { hl_degree, session_id, description } = req.body;
+        const { session_id, description } = req.body;
         const userId = req.user?._id;
-        if (!hl_degree) {
-            return res.status(500).json({ success: 0, message: "Hearing loss degree hl_degree is required" })
+        if (!session_id || !mongoose.Types.ObjectId.isValid(session_id)) {
+            return res.status(400).json({ success: 0, message: "Session is required" });
         }
-        if (!session_id) {
-            return res.status(500).json({ success: 0, message: "Session is required" })
+        const right = validDb(req.body.right_ear_db);
+        const left = validDb(req.body.left_ear_db);
+        let overall = validDb(req.body.hl_degree);
+        if (Number.isNaN(right)) return res.status(400).json({ success: 0, message: "Right ear (RT) must be between -10 and 120 dB HL" });
+        if (Number.isNaN(left)) return res.status(400).json({ success: 0, message: "Left ear (LT) must be between -10 and 120 dB HL" });
+        if (Number.isNaN(overall)) return res.status(400).json({ success: 0, message: "hl_degree must be between -10 and 120 dB HL" });
+        if (overall === null) {
+            const ears = [right, left].filter((v) => v !== null);
+            if (!ears.length) {
+                return res.status(400).json({ success: 0, message: "Enter the hearing level for the right ear (RT) and/or left ear (LT) in dB HL" });
+            }
+            overall = Math.round((ears.reduce((x, y) => x + y, 0) / ears.length) * 10) / 10;
         }
-
         if (!req.file) {
-            return res.status(400).json({
-                success: 0,
-                message: "File is required"
-            });
+            return res.status(400).json({ success: 0, message: "File is required" });
         }
-        const filePath = req.file.path;
         const udata = {
-            file: filePath,
+            file: req.file.path,
             description,
             user: userId,
-            hl_degree: hl_degree,
+            hl_degree: overall,
+            right_ear_db: right,
+            left_ear_db: left,
             session_id: session_id
         }
-        if (req.user.role == "Admin" && req.body.user) {
+        if (["Admin", "SubAdmin"].includes(req.user.role) && req.body.user && mongoose.Types.ObjectId.isValid(req.body.user)) {
             udata['user'] = req.body.user
         }
-        // Create document in MongoDB
         const prescription = await UserOfflinePrescription.create(udata);
-
-        return res.status(200).json({
-            success: 1,
-            message: "Prescription uploaded successfully",
-            data: prescription
-        });
-
+        return res.status(200).json({ success: 1, message: "Report uploaded successfully", data: prescription });
     } catch (err) {
-
-        return res.status(500).json({
-            success: 0,
-            message: err.message
-        });
+        console.error(err);
+        return res.status(500).json({ success: 0, message: "Internal server error" });
     }
 };
 exports.listPrescription = async (req, res) => {
@@ -950,4 +953,4 @@ exports.deletePrescription = async (req, res) => {
             message: err.message
         });
     }
-};
+};

@@ -29,4 +29,8 @@ const schema = new Schema({
     }
 }, { timestamps: true });
 
-module.exports = new model('Setting', schema);
+const { invalidateOnWrite } = require("../utils/memoCache");
+schema.index({ type: 1, createdAt: 1 });
+invalidateOnWrite(schema, "questions"); // question options come from settings
+
+module.exports = new model('Setting', schema);
