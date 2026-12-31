@@ -5,6 +5,7 @@ const TestAttempt = require("../models/TestAttempt");
 const GroupQuestionAttempts = require("../models/GroupQuestionAttempts");
 const MedicalTest = require("../models/MedicalTest");
 const UserTest = require("../models/UserTest");
+const N = require("../services/notifications");
 const { default: mongoose } = require("mongoose");
 const VariantKey = require("../models/VariantKey");
 const Setting = require("../models/Setting");
@@ -47,6 +48,7 @@ exports.createOrUpdateAttempt = async (req, res) => {
             { new: true, upsert: true, setDefaultsOnInsert: true, includeResultMetadata: true },
         );
         const created = !attempt.lastErrorObject?.updatedExisting;
+        if (created) N.later(() => N.answerSaved({ session_id, test_name, user }));
         return res.status(created ? 201 : 200).json({ message: created ? "Answer saved" : "Answer updated", data: attempt.value, success: 1 });
     } catch (err) {
         console.error(err);

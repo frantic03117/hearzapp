@@ -8,5 +8,5 @@ router.post('/manual', Auth, allowRoles('Admin', 'SubAdmin', 'Clinic', 'Doctor')
 router.put('/update', Auth, update_booking);
 router.put('/cancel', Auth, cancel_booking);
 router.get('/', Auth, get_booking);
-router.get('/update-payment-status/:orderId', update_payment_status);
+router.get('/update-payment-status/:orderId', Auth, update_payment_status);
 module.exports = router;

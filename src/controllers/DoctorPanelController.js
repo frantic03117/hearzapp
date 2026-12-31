@@ -15,6 +15,7 @@ const PrescriptionCategory = require("../models/PrescriptionCategory");
 const UserOfflinePrescription = require("../models/UserOfflinePrescription");
 const { verifyPassword } = require("../utils/password");
 const { createAppointment, rescheduleAppointment } = require("../services/appointments");
+const { bookingCancelled } = require("../services/payments");
 const { hhieForSessions } = require("../services/testReport");
 const { doctorClinicIds } = require("../services/schedule");
 const { ok, fail, serverError, getPaging, buildPagination, escapeRegex } = require("../utils/response");
@@ -212,7 +213,11 @@ exports.updateAppointmentStatus = async (req, res) => {
             await Slot.deleteOne({ _id: booking.booked_slot }); // free the slot again
             booking.booked_slot = null;
         }
+        if (status === "Cancelled") Object.assign(booking, { cancelled_at: new Date(), cancelled_by_role: "Doctor" });
+        booking.pay_before = null; // no longer released when it is not paid
         await booking.save();
+        // a paid one is listed for a refund, an open payment is closed
+        if (status === "Cancelled") await bookingCancelled(await Booking.findById(booking._id));
         return ok(res, booking, "Appointment updated successfully");
     } catch (err) {
         return serverError(res, err);

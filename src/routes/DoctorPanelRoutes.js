@@ -4,6 +4,7 @@ const store = require("../middleware/Upload");
 const { rateLimit } = require("../middleware/Security");
 const c = require("../controllers/DoctorPanelController");
 const speech = require("../controllers/SpeechReportController");
+const notifications = require("../controllers/NotificationController");
 
 // ENT Doctor panel  ->  /api/v1/doctor-panel
 const router = Router();
@@ -43,6 +44,10 @@ router.get("/speech-reports/:id", speech.detail);
 router.get("/speech-reports/:id/pdf", speech.pdf);
 router.put("/speech-reports/:id", speech.update);
 router.delete("/speech-reports/:id", speech.remove);
+
+router.get("/notifications", notifications.list);
+router.get("/notifications/unread", notifications.unread);
+router.put("/notifications/read", notifications.read);
 
 router.get("/profile", c.profile);
 router.put("/profile", store.single("profile_image"), c.updateProfile);

@@ -7,6 +7,7 @@ const Booking = require("../models/Booking");
 const Slot = require("../models/Slot");
 const User = require("../models/User");
 const S = require("./schedule");
+const P = require("./payments");
 
 const MODES = ["Clinic", "Online", "Home"];
 const CLOSED = ["Completed", "Cancelled", "cancelled", "No-Show"];
@@ -75,7 +76,7 @@ async function createAppointment(actor, body, { paid }) {
     const role = actor.role;
     const doctorId = role === "Doctor" ? actor._id : body.doctor_id || body.doctor;
     if (!S.isId(doctorId)) return err("Doctor is required");
-    const doctor = role === "Doctor" ? actor : await User.findOne({ _id: doctorId, role: "Doctor" }).select("clinic clinics consultation_charge online_fee name").lean();
+    const doctor = role === "Doctor" ? actor : await User.findOne({ _id: doctorId, role: "Doctor" }).select("clinic clinics category_fee consultation_charge online_fee offline_fee name").lean();
     if (!doctor) return err("Doctor not found", 404);
     if (role === "Clinic" && !S.doctorClinicIds(doctor).includes(String(actor._id))) return err("Doctor does not belong to your clinic", 403);
 
@@ -98,6 +99,20 @@ async function createAppointment(actor, body, { paid }) {
         userId = p.user._id;
     }
 
+    if (role === "User" && S.istDateTime(t.info.ymd, S.toHHmm(t.startMin)) <= new Date()) return err("This time has already passed. Choose another time.");
+
+    // paid: true = app booking. The fee comes from the doctor, never from the client.
+    const fee = paid ? P.feeOf(doctor, body.service, mode) : null;
+    const payment = !paid ? { status: "booked", payment_status: "Not required" }
+        : fee === 0 ? { status: "booked", payment_status: "Not required", fee }
+            : fee === null ? { status: "booked", payment_status: "Pay at clinic" }
+                : { status: "pending", payment_status: "Pending", fee };
+    // apps from before online payment don't send a key; their bookings are not released
+    if (body.request_key) payment.request_key = String(body.request_key).slice(0, 80);
+    if (payment.status === "pending" && payment.request_key && P.enabled()) {
+        payment.pay_before = moment.min(moment().add(P.HOLD_MINUTES, "minutes"), moment(S.istDateTime(t.info.ymd, S.toHHmm(t.startMin)))).toDate();
+    }
+
     const r = await S.reserve({ doctor: doctor._id, clinic: t.clinic, date: t.info, startMin: t.startMin, endMin: t.endMin, slotId: t.slotId });
     if (r.error) return err(r.error, 409);
 
@@ -114,8 +129,7 @@ async function createAppointment(actor, body, { paid }) {
             language: body.language || undefined,
             address: body.address || undefined,
             notes: body.notes ? String(body.notes).slice(0, 1000) : null,
-            status: paid ? "pending" : "booked",
-            payment_status: paid ? "Pending" : "Not required",
+            ...payment,
             created_by: actor._id, created_by_role: role,
         });
         return { booking };
@@ -129,13 +143,13 @@ async function createAppointment(actor, body, { paid }) {
 const USER_LOCKED_FIELDS = [
     "status", "payment_status", "gateway_order_id", "payment_gateway_request", "payment_gateway_response",
     "consultation_charge", "amount", "fee", "price", "discount", "voucher", "promo_code",
+    "pay_before", "paid_at", "payment_id", "request_key",
     "user", "doctor", "doctor_id", "service", "booked_slot", "duration", "start_time", "end_time",
     "is_rescheduled", "reschedule_count", "reschedule_history", "created_by", "created_by_role",
     "bill_no", "manual_booking_id", "request_id", "is_completed",
 ];
 
-/** Payment went through (Razorpay sets payment_status "Success"). */
-const isPaid = (booking) => ["success", "paid"].includes(String(booking?.payment_status || "").toLowerCase());
+const { isPaid } = P;
 
 /** Can this actor reschedule this booking now? */
 function rescheduleBlocker(actor, booking) {
@@ -145,6 +159,16 @@ function rescheduleBlocker(actor, booking) {
         if (!isPaid(booking)) return "Only paid appointments can be rescheduled. Please complete the payment or contact the clinic.";
         const hoursLeft = moment(booking.start_at).diff(moment(), "minutes") / 60;
         if (hoursLeft < USER_RESCHEDULE_HOURS) return `Appointments can only be rescheduled at least ${USER_RESCHEDULE_HOURS} hours before the start time. Please contact the clinic.`;
+    }
+    return null;
+}
+
+/** Can this actor cancel this booking now? Patients: only while it is not paid. */
+function cancelBlocker(actor, booking) {
+    if (CLOSED.includes(booking.status)) return `This appointment is already ${booking.status.toLowerCase()}`;
+    if (actor.role === "User") {
+        if (isPaid(booking)) return "A paid appointment can't be cancelled. You can reschedule it, or contact the clinic.";
+        if (moment(booking.start_at).isBefore(moment())) return "The time of this appointment has passed";
     }
     return null;
 }
@@ -224,4 +248,4 @@ async function rescheduleAppointment(actor, booking, body) {
     return { booking: updated };
 }
 
-module.exports = { USER_LOCKED_FIELDS, isPaid, MODES, CLOSED, USER_RESCHEDULE_HOURS, createAppointment, rescheduleAppointment, rescheduleBlocker, resolvePatient };
+module.exports = { USER_LOCKED_FIELDS, isPaid, MODES, CLOSED, USER_RESCHEDULE_HOURS, createAppointment, rescheduleAppointment, rescheduleBlocker, cancelBlocker, resolvePatient };

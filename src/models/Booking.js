@@ -82,6 +82,17 @@ const bookingSchema = new Schema({
         type: String,
         default: "Pending"
     },
+    // fee in rupees when it was booked; a doctor's later price change has no effect
+    fee: { type: Number },
+    // app bookings: the time is released when it is not paid until then
+    pay_before: { type: Date, default: null },
+    paid_at: { type: Date, default: null },
+    payment_id: { type: String },
+    // sent by the app: a repeated request returns the same booking
+    request_key: { type: String },
+    cancelled_at: { type: Date, default: null },
+    cancelled_by_role: { type: String, default: null }, // User, Doctor, Admin, Clinic or System (not paid in time)
+    cancel_reason: { type: String, default: null },
     // who created it: "User" (app, paid flow), "Doctor" / "Admin" / "Clinic" (panel, no payment)
     created_by: { type: Schema.Types.ObjectId, ref: "User", default: null },
     created_by_role: { type: String, default: "User" },
@@ -108,6 +119,8 @@ const bookingSchema = new Schema({
     }
 }, { timestamps: true });
 bookingSchema.index({ doctor: 1, start_at: 1 });
+bookingSchema.index({ status: 1, pay_before: 1 });
+bookingSchema.index({ user: 1, request_key: 1 }, { unique: true, partialFilterExpression: { request_key: { $type: "string" } } });
 bookingSchema.pre("save", async function (next) {
     if (!this.booking_id) {
         // Atomically increment counter
@@ -131,18 +144,15 @@ bookingSchema.pre("save", async function (next) {
         const nextYear = year + 1;
         const prefix = `${year.toString().slice(-2)}-${nextYear.toString().slice(-2)}`;
 
-        const lastBooking = await this.constructor
-            .findOne({ bill_no: new RegExp(`^${prefix}/`) })
-            .sort({ bill_no: -1 })
-            .exec();
-
-        let nextNumber = 1;
-        if (lastBooking && lastBooking.bill_no) {
-            const parts = lastBooking.bill_no.split("/");
-            nextNumber = parseInt(parts[1]) + 1;
+        const id = `bill_${prefix}`;
+        if (!(await Counter.exists({ _id: id }))) {
+            // continue after the highest number so far (as a number: "9" sorts after "10" as text)
+            const used = await this.constructor.find({ bill_no: new RegExp(`^${prefix}/`) }).select("bill_no").lean();
+            const last = used.reduce((max, b) => Math.max(max, parseInt(b.bill_no.split("/")[1], 10) || 0), 0);
+            await Counter.updateOne({ _id: id }, { $setOnInsert: { seq: last } }, { upsert: true }).catch((e) => { if (e.code !== 11000) throw e; });
         }
-
-        this.bill_no = `${prefix}/${nextNumber}`;
+        const bill = await Counter.findByIdAndUpdate(id, { $inc: { seq: 1 } }, { new: true });
+        this.bill_no = `${prefix}/${bill.seq}`;
     }
 
     next();

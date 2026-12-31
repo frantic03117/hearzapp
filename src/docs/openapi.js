@@ -319,10 +319,10 @@ add("/slot/un-block", "post", op(T_SLOT, "Remove a block or leave entry", {
 const T_BOOK = "Bookings";
 add("/booking", "post", op(T_BOOK, "Book a slot (patient app)", {
     auth: "User",
-    description: "The slot is blocked on the doctor's whole timeline (every clinic and mode). Status starts `pending`, payment `Pending`.",
+    description: "The slot is blocked on the doctor's whole timeline (every clinic and mode). The fee comes from the doctor. With a fee: status `pending`, payment `Pending`, and the time is released when it is not paid before `pay_before`. Free: `booked` at once. Sending the same `request_key` again returns the same booking.",
     body: body({
         service: d(ID, "Service (Setting id)"), clinic_id: ID, doctor_id: ID, slot_id: d(ID, "Slot from GET /slot/find"), booking_date: DATE,
-        mode: d(en("Online", "Clinic", "Home"), "Default Online"), language: STR, address: d(STR, "Home visits"), notes: STR,
+        mode: d(en("Online", "Clinic", "Home"), "Default Online"), language: STR, address: d(STR, "Home visits"), notes: STR, request_key: d(STR, "Random text, new for every booking"),
     }, ["service", "clinic_id", "doctor_id", "slot_id", "booking_date"]),
 }));
 add("/booking/manual", "post", op(T_BOOK, "Create an appointment without payment (staff)", {
@@ -339,9 +339,9 @@ add("/booking/manual", "post", op(T_BOOK, "Create an appointment without payment
     }, ["date"]),
 }));
 add("/booking", "get", op(T_BOOK, "List bookings", {
-    description: "Users see their own, doctors theirs, clinics their clinic's. Times are IST strings. Each row has `can_reschedule` and (patients) `reschedule_until`.",
+    description: "Users see their own, doctors theirs, clinics their clinic's. Times are IST strings. Each row has `can_reschedule`, `can_cancel` (with the reason in `reschedule_info` / `cancel_info` when not), `can_pay` and (patients) `reschedule_until`.",
     params: [
-        q("id", ID), q("date", DATE, "booking_date"),
+        q("id", ID), q("date", DATE, "booking_date"), q("when", en("upcoming", "past", "cancelled"), "Tabs of the app, sorted by time"),
         q("filters", STR, 'JSON. Allowed keys: status, payment_status, mode, user, doctor, clinic, service, manual_booking_id, bill_no, is_rescheduled, created_by_role (equality or {"$regex":"x"}), start_at / booking_date / createdAt ({"$gte":..,"$lte":..})'),
         ...PAGE,
     ],
@@ -354,11 +354,53 @@ add("/booking/update", "put", op(T_BOOK, "Reschedule a booking", {
         clinic_id: ID, doctor_id: d(ID, "Admin / Clinic only"), mode: en("Clinic", "Online", "Home"), reason: d(STR, "Shown in the history (max 500)"),
     }, ["booking_id"]),
 }));
-add("/booking/cancel", "put", op(T_BOOK, "Cancel a booking", { body: body({ booking_id: ID }, ["booking_id"]), description: "Frees the time again." }));
-add("/booking/update-payment-status/{orderId}", "get", op(T_BOOK, "Refresh payment status from Razorpay", { auth: false, params: [p("orderId", "Razorpay order id")] }));
+add("/booking/cancel", "put", op(T_BOOK, "Cancel a booking", {
+    description: "Frees the time again. A patient can cancel only while the appointment is not paid (403 otherwise). When staff cancel a paid appointment, its payment is listed with `needs_refund`.",
+    body: body({ booking_id: ID, reason: d(STR, "Staff only") }, ["booking_id"]),
+}));
+add("/booking/update-payment-status/{orderId}", "get", op(T_BOOK, "Refresh payment status from Razorpay (older apps)", { description: "Own orders only. New apps use /payment/status/{bookingId}.", params: [p("orderId", "Razorpay order id")] }));
+
+/* ---------- Notifications */
+const T_NOTE = "Notifications";
+const NOTE_READ = { description: "`{ id }` for one, `{ all: true }` for all. Returns how many are left.", body: body({ id: ID, all: d({ type: "boolean" }, "All of them") }) };
+const NOTE_LIST = [q("unread", en("true"), "Only the ones not read yet"), ...PAGE];
+add("/notification", "get", op(T_NOTE, "My notifications", { description: "For app users, therapists and admins. `link.screen`: hearing_test, questionnaire, speech_report, user or doctor, with `link.id`. Made automatically: welcome (account created), finished test (also for the patient's therapists and the admins), PDF downloaded, new account (admins).", params: NOTE_LIST }));
+add("/notification/unread", "get", op(T_NOTE, "Number of unread notifications"));
+add("/notification/read", "put", op(T_NOTE, "Mark as read", NOTE_READ));
+add("/notification/audience", "get", op(T_NOTE, "How many people would get a message", { auth: "Admin or SubAdmin", params: [qr("audience", en("users", "therapists", "everyone"))] }));
+add("/notification/send", "post", op(T_NOTE, "Send a custom notification", {
+    auth: "Admin or SubAdmin", description: "The same `request_key` never sends twice.",
+    body: body({ audience: en("selected", "users", "therapists", "everyone"), receivers: d(arr(ID), "For `selected`: users or therapists, up to 500"), title: d(STR, "Up to 100 letters"), body: d(STR, "Up to 1000 letters"), request_key: d(STR, "Random text, new for every message") }, ["audience", "title", "body", "request_key"]),
+}));
+add("/notification/sent", "get", op(T_NOTE, "Sent notifications", { auth: STAFF, description: "With the number of receivers (`total`) and how many have read it (`read`).", params: PAGE }));
+
+/* ---------- Payments */
+const T_PAY = "Payments";
+const PAY_Q = [
+    q("status", en("created", "paid", "cancelled", "refunded"), "Staff only"), q("needs_refund", en("true"), "Staff only: money that has to be returned"), q("booking", ID, "One appointment"), q("user", ID, "Staff only"),
+    q("keyword", STR, "Staff only: name, mobile, booking number, bill number, order or payment id"), q("from", DATE, "Staff only"), q("to", DATE, "Staff only"),
+];
+add("/payment/order", "post", op(T_PAY, "Start paying for an appointment", {
+    description: "Returns the open Razorpay order of the booking, or creates it. Calling it again never creates a second one. Open `path` (relative to this server) in the browser to pay.",
+    body: body({ booking_id: ID }, ["booking_id"]),
+}));
+add("/payment/status/{bookingId}", "get", op(T_PAY, "Has my appointment been paid?", { description: "Asks Razorpay at most every 8 seconds, so it also works without the webhook.", params: [p("bookingId")] }));
+add("/payment", "get", op(T_PAY, "Payment history", { description: "Patients get their own, staff all. `attempts` holds every try, also the failed ones. Amounts are in rupees.", params: [...PAY_Q, ...PAGE] }));
+add("/payment/export", "get", op(T_PAY, "Export payments (Excel)", { auth: STAFF, params: PAY_Q, responses: XLSX_RESPONSE }));
+add("/payment/checkout/{key}", "get", op(T_PAY, "Checkout page (HTML)", { auth: false, params: [p("key", "From /payment/order")] }));
+add("/payment/checkout/{key}", "post", op(T_PAY, "Result of the Razorpay window", {
+    auth: false, description: "Sent by the checkout page. The signature is checked, then the payment is read from Razorpay.", params: [p("key", "From /payment/order")],
+    body: body({ razorpay_order_id: STR, razorpay_payment_id: STR, razorpay_signature: STR }, ["razorpay_order_id", "razorpay_payment_id", "razorpay_signature"]),
+}));
+add("/payment/webhook", "post", op(T_PAY, "Razorpay webhook", {
+    auth: false, description: "Only for Razorpay. Needs `X-Razorpay-Signature` (secret: RAZORPAY_WEBHOOK_SECRET). An event with a known `x-razorpay-event-id` is not handled twice.",
+}));
 
 /* ---------- Doctor panel */
 const T_DP = "Doctor panel";
+add("/doctor-panel/notifications", "get", op(T_DP, "My notifications", { params: NOTE_LIST }));
+add("/doctor-panel/notifications/unread", "get", op(T_DP, "Number of unread notifications"));
+add("/doctor-panel/notifications/read", "put", op(T_DP, "Mark as read", NOTE_READ));
 const DOC = "Doctor";
 const APPT_FILTERS = [
     q("status", STR, "pending, booked, Completed, Cancelled, No-Show"), q("payment_status"), q("mode", en("Clinic", "Online", "Home")),
@@ -741,7 +783,7 @@ module.exports = {
         ].join("\n\n"),
     },
     servers: [{ url: "/api/v1", description: "This server" }],
-    tags: [T_USER, "Admin", T_DOC, T_CLINIC, T_SLOT, T_BOOK, T_DP, T_RX, T_TEST, T_SPEECH, T_SUG, T_SHOP, T_CMS, T_MISC].map((name) => ({ name })),
+    tags: [T_USER, "Admin", T_DOC, T_CLINIC, T_SLOT, T_BOOK, T_PAY, T_NOTE, T_DP, T_RX, T_TEST, T_SPEECH, T_SUG, T_SHOP, T_CMS, T_MISC].map((name) => ({ name })),
     components: {
         securitySchemes: { bearerAuth: { type: "http", scheme: "bearer", bearerFormat: "JWT" } },
         schemas: {

@@ -13,6 +13,7 @@ const { SECRET_KEY } = require("../utils/config");
 const User = require("../models/User");
 const Booking = require("../models/Booking");
 const UserTest = require("../models/UserTest");
+const N = require("../services/notifications");
 const SpeechReport = require("../models/SpeechReport");
 const { SEVERITIES, SECTION_KEYS } = SpeechReport;
 const { STAFF, same } = require("../services/sessions");
@@ -207,7 +208,7 @@ exports.pdfLink = async (req, res) => {
     try {
         const report = await find(req.params.id, req.user);
         if (!report) return fail(res, "Report not found", 404);
-        const key = jwt.sign({ speech_report: String(report._id) }, SECRET_KEY, { expiresIn: "10m" });
+        const key = jwt.sign({ speech_report: String(report._id), by: String(req.user._id) }, SECRET_KEY, { expiresIn: "10m" });
         return ok(res, { path: `speech-report/pdf/${key}`, expires_in: 600 }, "Download link");
     } catch (err) {
         return serverError(res, err);
@@ -216,11 +217,15 @@ exports.pdfLink = async (req, res) => {
 
 exports.pdfByKey = async (req, res) => {
     try {
-        let id;
+        let id, by, iat;
         try {
-            id = jwt.verify(req.params.key, SECRET_KEY, { algorithms: ["HS256"] }).speech_report;
+            ({ speech_report: id, by, iat } = jwt.verify(req.params.key, SECRET_KEY, { algorithms: ["HS256"] }));
         } catch (_) { /* answered below */ }
         const report = isId(id) ? await SpeechReport.findOne({ _id: id, is_deleted: false }).populate(populate(false)) : null;
+        // the owner is told, not the therapist who looks at it
+        if (report && by && req.method === "GET" && same(report.user, by)) {
+            res.on("finish", () => { if (res.statusCode === 200) N.later(() => N.pdfDownloaded(by, report, `${id}:${iat}`)); });
+        }
         return report ? await sendPdf(res, report) : fail(res, "This download link has expired. Open the report in the app and try again.", 404);
     } catch (err) {
         return serverError(res, err);
@@ -240,6 +245,7 @@ exports.fromSession = async (req, res) => {
         if (!session || !(same(session.user, req.user._id) || isStaff(req.user))) return fail(res, "Test session not found", 404);
         const report = await fromSession(session_id, { name: String(person_name ?? "").trim().slice(0, 100), age: ageFrom(person_age) });
         if (!report || report.is_deleted) return fail(res, "No speech questions were answered in this test", 422);
+        N.later(() => N.speechReportMade(report));
         await report.populate(populate(false));
         return ok(res, view(report, req.user), "Language assessment report");
     } catch (err) {

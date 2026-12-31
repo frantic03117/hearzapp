@@ -1,6 +1,7 @@
 const { normFreq, validDb, mergePoints } = require("../services/audiology");
 const MedicalTest = require("../models/MedicalTest");
 const User = require("../models/User");
+const N = require("../services/notifications");
 const UserTest = require("../models/UserTest");
 
 exports.startTest = async (req, res) => {
@@ -90,7 +91,8 @@ exports.updateEarTest = async (req, res) => {
         // a re-tested frequency replaces the old value instead of being added twice
         const ndata = mergePoints(findtst[ear] || [], eardata);
 
-        await MedicalTest.findByIdAndUpdate(id, { $set: { [ear]: ndata } })
+        const saved = await MedicalTest.findByIdAndUpdate(id, { $set: { [ear]: ndata } }, { new: true }).lean();
+        N.later(() => N.hearingTestSaved(saved));
 
         return res.json({ success: 1, message: "Ear updated" });
     } catch (err) {

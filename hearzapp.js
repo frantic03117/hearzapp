@@ -27,6 +27,7 @@ database.on('error', (error) => {
 });
 database.once('connected', () => {
     console.log('Database connected');
+    require('./src/services/payments').startJobs(); // releases times that were not paid
 });
 // ---------- Server (HTTPS when certificates are configured)
 let server;
@@ -57,7 +58,11 @@ app.use(cors({
 if (config.CORS_ORIGINS.length === 0) {
     console.warn('[security] CORS_ORIGINS not set in .env - every browser origin is allowed.');
 }
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({
+    limit: '1mb',
+    // Razorpay signs the exact bytes of a webhook
+    verify: (req, res, buf) => { if (req.originalUrl.startsWith('/api/v1/payment/webhook')) req.rawBody = Buffer.from(buf); },
+}));
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 app.use(mongoSanitize);
 
@@ -118,6 +123,8 @@ const vroutes = require('./src/routes/VoucherRoutes');
 const testAttempt = require('./src/routes/TestAttemptRoute');
 const suggestRoute = require('./src/routes/SuggestionQuestionRoute');
 const queryRoute = require('./src/routes/queryRoute');
+const notificationRoutes = require('./src/routes/NotificationRoutes');
+const paymentRoutes = require('./src/routes/PaymentRoutes');
 const speechReportRoutes = require('./src/routes/SpeechReportRoutes');
 const doctorPanelRoutes = require('./src/routes/DoctorPanelRoutes');
 
@@ -151,6 +158,8 @@ app.use('/api/v1/suggestion', adminWriteExceptAttempts, suggestRoute);
 app.use('/api/v1/query', queryRoute);
 app.use('/api/v1/doctor-panel', doctorPanelRoutes);
 app.use('/api/v1/speech-report', speechReportRoutes);
+app.use('/api/v1/payment', paymentRoutes);
+app.use('/api/v1/notification', notificationRoutes);
 
 app.get('/', (req, res) => res.send('Soft hear  Started'))
 

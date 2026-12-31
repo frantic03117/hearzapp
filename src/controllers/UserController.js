@@ -3,6 +3,7 @@ const User = require("../models/User");
 const OtpModel = require("../models/Otp");
 const DoctorSpecialization = require("../models/DoctorSpecialization");
 const { SECRET_KEY, OTP_IN_RESPONSE, PANEL_TOKEN_TTL } = require("../utils/config");
+const N = require("../services/notifications");
 const { verifyPassword, isHashed, hashPassword } = require("../utils/password");
 const { escapeRegex } = require("../utils/response");
 // Fields a user may never set on themselves through profile endpoints
@@ -118,6 +119,7 @@ exports.verify_otp = async (req, res) => {
                 token = jwt.sign({ user: tokenuser }, SECRET_KEY, { expiresIn: "30 days" });
 
                 await User.findOneAndUpdate({ _id: userExists._id }, { $set: { jwt_token: token } });
+                N.later(() => N.firstLogin(userExists));
 
             }
             return res.json({
@@ -758,6 +760,7 @@ exports.store_profile = async (req, res) => {
         }
 
         const token = jwt.sign({ user: { _id: resp._id } }, SECRET_KEY, { expiresIn: "1d" });
+        N.later(() => N.accountCreated(resp));
 
         return res.json({ success: 1, token, message: "User created successfully", data: resp });
 
