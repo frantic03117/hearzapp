@@ -8,6 +8,10 @@ const router = Router();
 router.post('/', Auth, createOrUpdateAttempt);
 router.get('/', Auth, getAttempts);
 
+// app profile: questionnaires of the logged-in user (taken by or for them)
+router.get('/my-responses', Auth, responses.mine);
+router.get('/my-responses/:id', Auth, responses.myDetail);
+
 // admin panel: all questionnaire responses grouped by test session
 router.get('/responses', Auth, staff, responses.list);
 router.get('/responses/tests', Auth, staff, responses.tests);

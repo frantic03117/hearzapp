@@ -47,5 +47,6 @@ const testAttemptSchema = new Schema({
 }, { timestamps: true });
 
 testAttemptSchema.index({ session_id: 1, test_name: 1, question: 1 });
+testAttemptSchema.index({ test_name: 1, user: 1 });
 
 module.exports = model("TestAttempt", testAttemptSchema);

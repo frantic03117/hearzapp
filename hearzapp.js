@@ -118,6 +118,7 @@ const vroutes = require('./src/routes/VoucherRoutes');
 const testAttempt = require('./src/routes/TestAttemptRoute');
 const suggestRoute = require('./src/routes/SuggestionQuestionRoute');
 const queryRoute = require('./src/routes/queryRoute');
+const speechReportRoutes = require('./src/routes/SpeechReportRoutes');
 const doctorPanelRoutes = require('./src/routes/DoctorPanelRoutes');
 
 app.use('/api/v1/user', userroutes);
@@ -149,6 +150,7 @@ app.use('/api/v1/test-attempt', testAttempt);
 app.use('/api/v1/suggestion', adminWriteExceptAttempts, suggestRoute);
 app.use('/api/v1/query', queryRoute);
 app.use('/api/v1/doctor-panel', doctorPanelRoutes);
+app.use('/api/v1/speech-report', speechReportRoutes);
 
 app.get('/', (req, res) => res.send('Soft hear  Started'))
 

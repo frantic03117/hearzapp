@@ -1,6 +1,7 @@
 const { normFreq, validDb, mergePoints } = require("../services/audiology");
 const MedicalTest = require("../models/MedicalTest");
 const User = require("../models/User");
+const UserTest = require("../models/UserTest");
 
 exports.startTest = async (req, res) => {
     try {
@@ -23,7 +24,8 @@ exports.startTest = async (req, res) => {
             } else {
                 const udata = {
                     name: name,
-                    mobile: mobile
+                    mobile: mobile,
+                    role: "User"
                 }
                 if (dob) udata['dob'] = dob;
                 if (gender) udata['gender'] = gender;
@@ -45,6 +47,9 @@ exports.startTest = async (req, res) => {
             'for_self': for_self,
         };
         const resp = await MedicalTest.create(data);
+        // every answer and report of the session belongs to the person who is tested
+        const relation = for_self == "No" && req.body.relation ? String(req.body.relation).slice(0, 50) : undefined;
+        await UserTest.updateOne({ _id: session_id, user: req.user._id }, { $set: { patient, for_self, ...(relation ? { relation } : {}) } });
         return res.json({ success: 1, message: "Test created successfully", data: resp });
     } catch (err) {
         return res.json({ success: 0, message: err.message });

@@ -3,6 +3,7 @@ const { Auth, allowRoles } = require("../middleware/Auth");
 const store = require("../middleware/Upload");
 const { rateLimit } = require("../middleware/Security");
 const c = require("../controllers/DoctorPanelController");
+const speech = require("../controllers/SpeechReportController");
 
 // ENT Doctor panel  ->  /api/v1/doctor-panel
 const router = Router();
@@ -33,6 +34,15 @@ router.get("/prescriptions", c.prescriptions);
 router.post("/prescriptions", c.createPrescription);
 router.put("/prescriptions/:id", c.updatePrescription);
 router.delete("/prescriptions/:id", c.deletePrescription);
+
+router.get("/speech-reports", speech.list);
+router.post("/speech-reports", speech.create);
+router.get("/speech-reports/export", speech.exportXlsx);
+router.get("/speech-reports/next-session", speech.next);
+router.get("/speech-reports/:id", speech.detail);
+router.get("/speech-reports/:id/pdf", speech.pdf);
+router.put("/speech-reports/:id", speech.update);
+router.delete("/speech-reports/:id", speech.remove);
 
 router.get("/profile", c.profile);
 router.put("/profile", store.single("profile_image"), c.updateProfile);

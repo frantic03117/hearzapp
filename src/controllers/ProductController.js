@@ -1,6 +1,7 @@
 const { default: mongoose } = require("mongoose");
 const Cart = require("../models/Cart");
 const Product = require("../models/Product");
+const Setting = require("../models/Setting");
 const UserTest = require("../models/UserTest");
 const VariantKey = require("../models/VariantKey");
 async function generateUniqueSlug(name) {
@@ -168,7 +169,9 @@ exports.getProducts = async (req, res) => {
         if (req.query.category && mongoose.Types.ObjectId.isValid(req.query.category)) fdata["category"] = req.query.category;
 
         // ----- ALLOWED VARIANT KEYS -----
-        const allowedKeys = await VariantKey.find({ form: "Variant" })
+        // the form is called "Product" on the live server, "Variant" on older ones; with the wrong name
+        // every filter except the price was ignored
+        const allowedKeys = await VariantKey.find({ form: { $in: ["Variant", "Product"] } })
             .select("key")
             .lean();
         const allowedKeySet = new Set(allowedKeys.map(k => k.key));
@@ -205,7 +208,8 @@ exports.getProducts = async (req, res) => {
                     return;
                 }
 
-                // ARRAY
+                // ARRAY (an empty one means no filter)
+                if (Array.isArray(value) && !value.length) return;
                 if (Array.isArray(value)) {
                     variantFilter[key] = { $in: value };
                     return;
@@ -284,6 +288,7 @@ exports.getProducts = async (req, res) => {
                     }
 
                     // 🔹 Case 2: array → use $in
+                    if (Array.isArray(value) && !value.length) return;
                     if (Array.isArray(value)) {
                         variantFilter[f.key_name] = { $in: value };
                         return;
@@ -357,6 +362,55 @@ exports.getProducts = async (req, res) => {
     }
 };
 
+
+/**
+ * GET /product/price-list?styles=RIC,BTE
+ * Every active hearing aid model with its price, in the price ranges of the settings ("price_range").
+ * A price between two ranges belongs to the lower one. `suits` = its style is one of `styles` (null when unknown).
+ */
+exports.priceList = async (req, res) => {
+    try {
+        const styles = String(req.query.styles ?? "").split(",").map((x) => x.trim().toUpperCase()).filter(Boolean).slice(0, 10);
+        const [products, settings] = await Promise.all([
+            Product.find({ isActive: { $ne: false } }).select("title brand variants").limit(2000).lean(),
+            Setting.find({ type: "price_range", isActive: { $ne: false } }).select("media_value title").lean(),
+        ]);
+        const ranges = settings
+            .map((x) => String(x.media_value ?? x.title ?? "").match(/^\s*(\d+)\s*-\s*(\d+)\s*$/))
+            .filter(Boolean)
+            .map((m) => ({ range: `${m[1]}-${m[2]}`, min: Number(m[1]), max: Number(m[2]), models: [] }))
+            .sort((a, b) => a.min - b.min);
+        if (!ranges.length) ranges.push({ range: null, min: 0, max: null, models: [] });
+
+        for (const p of products) {
+            for (const v of p.variants || []) {
+                if (v.isActive === false || !(Number(v.price) > 0)) continue;
+                const style = v.ha_style ? String(v.ha_style).trim() : null;
+                const target = [...ranges].reverse().find((r) => v.price >= r.min) ?? ranges[0];
+                target.models.push({
+                    product_id: p._id,
+                    variant_id: v._id,
+                    title: p.title,
+                    brand: v.brand || p.brand || null,
+                    ha_style: style,
+                    technology_level: v.technology_level || null,
+                    noiseCancellation: v.noiseCancellation || null,
+                    rechargeable: v.rechargeable || null,
+                    warranty: v.warranty || null,
+                    color: v.color || null,
+                    image: v.images?.[0] || null,
+                    price: v.price,
+                    suits: styles.length && style ? styles.includes(style.toUpperCase()) : null,
+                });
+            }
+        }
+        for (const r of ranges) r.models.sort((a, b) => a.price - b.price || String(a.title).localeCompare(String(b.title)));
+        return res.json({ success: 1, message: "Hearing aids by price", data: ranges });
+    } catch (err) {
+        console.error("priceList error:", err);
+        return res.status(500).json({ success: 0, message: "Internal server error", data: [] });
+    }
+};
 
 // Get Product by ID
 exports.getProductById = async (req, res) => {

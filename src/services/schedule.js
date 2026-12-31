@@ -10,6 +10,7 @@ const mongoose = require("mongoose");
 const moment = require("moment-timezone");
 const Slot = require("../models/Slot");
 const Booking = require("../models/Booking");
+const User = require("../models/User");
 
 const TZ = "Asia/Kolkata";
 const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -223,7 +224,40 @@ function breaksFromSlots(sorted) {
     return gaps.filter(([a, b]) => b - a > usual).map(([a, b]) => ({ from: toHHmm(a), to: toHHmm(b) }));
 }
 
+/** First free time of a doctor at each clinic within `days` days from today. Same rules as GET /slot. */
+async function nextFree(doctorId, days) {
+    const doctor = await User.findOne({ _id: doctorId, role: "Doctor", is_verified: true, is_deleted: { $ne: true } }).select("clinic clinics").lean();
+    const clinics = doctorClinicIds(doctor);
+    if (!clinics.length) return [];
+    const today = dayInfo(moment().tz(TZ).format("YYYY-MM-DD"));
+    const timings = await Slot.find({ doctor: doctorId, clinic: { $in: clinics }, status: "available", $or: [{ date: null }, { date: { $gte: today.day } }] })
+        .select("clinic weekdayName date start_time end_time").sort({ start_time: 1 }).lean();
+    const open = new Set(timings.map((t) => idStr(t.clinic)));
+    const found = [];
+    for (let i = 0; i < days && open.size; i++) {
+        const info = dayInfo(moment.tz(today.ymd, TZ).add(i, "days").format("YYYY-MM-DD"));
+        const ofDay = timings.filter((t) => t.weekdayName === info.weekday && (!t.date || t.date.getTime() === info.day.getTime()));
+        if (!ofDay.some((t) => open.has(idStr(t.clinic)))) continue;
+        const { leave, busy } = await getDoctorDay(doctorId, info);
+        if (leave.allDay) continue;
+        for (const clinic of [...open]) {
+            if (leave.clinics.has(clinic)) continue;
+            let list = ofDay.filter((t) => idStr(t.clinic) === clinic);
+            if (list.some((t) => t.date)) list = list.filter((t) => t.date); // a special day replaces the weekly timings
+            const free = list.find((t) => {
+                const s = toMin(t.start_time), e = toMin(t.end_time);
+                return !busy.some((b) => overlaps(s, e, b.start, b.end)) && moment.tz(`${info.ymd} ${t.start_time}`, "YYYY-MM-DD HH:mm", TZ).isAfter(moment());
+            });
+            if (!free) continue;
+            open.delete(clinic);
+            found.push({ doctor: String(doctorId), clinic, date: info.ymd, start_time: `${info.ymd} ${free.start_time}`, end_time: `${info.ymd} ${free.end_time}` });
+        }
+    }
+    return found;
+}
+
 module.exports = {
+    nextFree,
     parseBreaks, buildTimes, breaksFromSlots,
     TZ, WEEKDAYS, FREE_STATUSES, isId, idStr, doctorClinicIds, toMin, toHHmm, overlaps, dayInfo, istDateTime,
     getDoctorDay, whyBusy, reserve, templateSlot, scheduleClash,

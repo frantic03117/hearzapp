@@ -175,7 +175,7 @@ exports.product_suggestion_filter_question = async (req, res) => {
         const session_id = req.query.session_id;
         let userTest = null;
         let sessionFilters = [];
-        let hhie;
+        let hhie, recommendation;
 
         const questionsP = remember("questions", "filter-questions", 5 * 60 * 1000, () =>
             TestQuestion.find({ test_name: FILTER_TEST_ID }).populate("option_key", "key").sort({ createdAt: 1 }).lean());
@@ -186,6 +186,7 @@ exports.product_suggestion_filter_question = async (req, res) => {
             if (!exists) return res.status(404).json({ success: 0, message: "No test session found" });
             const report = await computeReport(session_id);
             hhie = report.hhie;
+            recommendation = report.recommendation;
             userTest = await saveFilters(session_id, report.filters);
             sessionFilters = userTest?.filters || [];
         }
@@ -217,7 +218,7 @@ exports.product_suggestion_filter_question = async (req, res) => {
             ? formattedResp.filter((item) => WANTED_FILTER_KEYS.includes(item.key)).map((item) => ({ ...item, question: FILTER_TITLES[item.key] || item.question }))
             : formattedResp;
 
-        return res.json({ success: 1, message: "List of filter questions", data: response, userTest, ...(session_id ? { hhie } : {}) });
+        return res.json({ success: 1, message: "List of filter questions", data: response, userTest, ...(session_id ? { hhie, recommendation } : {}) });
     } catch (err) {
         console.error("product_suggestion_filter_question ERROR:", err);
         return res.status(500).json({ success: 0, message: "Server error" });

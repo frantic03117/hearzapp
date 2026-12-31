@@ -1,4 +1,5 @@
 const { computeReport, saveFilters, answerScore } = require("../services/testReport");
+const { STAFF, same, canSee } = require("../services/sessions");
 const TestQuestion = require("../models/TestQuestion");
 const TestAttempt = require("../models/TestAttempt");
 const GroupQuestionAttempts = require("../models/GroupQuestionAttempts");
@@ -21,6 +22,11 @@ exports.createOrUpdateAttempt = async (req, res) => {
         if (!q) return res.status(400).json({ success: 0, message: "Question not found" });
         if (String(q.test_name?._id ?? q.test_name) !== String(test_name)) {
             return res.status(400).json({ success: 0, message: "Question does not belong to this test_name" });
+        }
+        // only into one's own session
+        const session = await UserTest.findById(session_id).select("user").lean();
+        if (session && !STAFF.includes(req.user.role) && !same(session.user, req.user._id)) {
+            return res.status(403).json({ success: 0, message: "This is not your test session" });
         }
         // the answer: one of the question's own options, or (form-key questions) a setting id / value
         let answerText = (q.options || []).find((o) => String(o._id) === String(selectedOption))?.option;
@@ -193,7 +199,10 @@ exports.fetch_group_question_answer = async (req, res) => {
     try {
         const { user, group, difficulty } = req.query;
         const fdata = {};
-        if (req.user.role == "Admin") {
+        // users only see their own answers; staff can choose a user
+        if (["Admin", "SubAdmin"].includes(req.user.role)) {
+            if (user) fdata['user'] = String(user)
+        } else {
             fdata['user'] = req.user._id
         }
         if (group) {
@@ -228,6 +237,11 @@ exports.get_test_report = async (req, res) => {
     try {
         const { session_id } = req.query;
         if (!session_id) return res.status(400).json({ success: 0, message: "session_id is required" });
+        const session = mongoose.isValidObjectId(session_id) ? await UserTest.findById(session_id).select("user patient").lean() : null;
+        // doctors keep access (they open results of their patients)
+        if (session && req.user.role !== "Doctor" && !(await canSee(session, req.user))) {
+            return res.status(403).json({ success: 0, message: "This is not your test session" });
+        }
         const r = await computeReport(session_id);
         let saved = await saveFilters(session_id, r.filters, req.user._id);
         if (!saved) saved = (await UserTest.create({ user: req.user._id, session_id: String(session_id), filters: r.filters })).toObject();
@@ -242,6 +256,7 @@ exports.get_test_report = async (req, res) => {
                 hearingSource: r.hearingSource,
                 hearingCategory: r.hearingCategory,
                 separate_category: r.separate_category,
+                recommendation: r.recommendation,
                 lifestyleGroup: r.lifestyleGroup,
                 groupFilters: r.groupFilters,
                 savedFilters: saved.filters,
@@ -256,7 +271,8 @@ exports.get_test_report = async (req, res) => {
 exports.start_test = async (req, res) => {
     try {
         const user_id = req.user._id;
-        const resp = await UserTest.create({ user: user_id });
+        // ?for_self=No – the test is for someone else (details follow with POST /ear-test)
+        const resp = await UserTest.create({ user: user_id, for_self: req.query.for_self === "No" ? "No" : "Yes" });
         return res.json({ success: 1, message: "Start session", data: resp })
 
     } catch (err) {

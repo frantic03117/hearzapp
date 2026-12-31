@@ -190,7 +190,7 @@ add("/user/hearing-medical-report", "post", op(T_USER, "Upload an outside hearin
     }, ["session_id", "file"], { multipart: true, files: { file: "PDF report" } }),
 }));
 add("/user/deletePrescription/{id}", "delete", op(T_USER, "Delete one of my uploaded reports", { params: [p("id")] }));
-add("/user/start-test", "get", op(T_USER, "Start a new hearing-test session", { description: "Returns the new session." }));
+add("/user/start-test", "get", op(T_USER, "Start a new hearing-test session", { description: "Returns the new session.", params: [q("for_self", en("Yes", "No"), "No = the test is for someone else. Default Yes")] }));
 add("/user/get-test-session", "get", op(T_USER, "Get one of my test sessions", { params: [qr("session_id", ID)] }));
 add("/user/group-difficulty", "post", op(T_USER, "Save the hearing-difficulty group answer", {
     body: body({ session_id: ID, group: d(ID, "Group (Setting id)") }, ["group"]),
@@ -282,6 +282,10 @@ add("/slot", "get", op(T_SLOT, "Slots of a doctor / clinic for a date", {
 add("/slot/find", "get", op(T_SLOT, "Slots for booking (app)", {
     auth: "optional", description: "Same as GET /slot. Booking details are only included for staff tokens.",
     params: [q("date", DATE, "Default today (IST)"), q("doctor", ID, "Required unless clinic is given"), q("clinic", ID, "Required unless doctor is given")],
+}));
+add("/slot/next", "get", op(T_SLOT, "First free time of doctors at each of their clinics", {
+    auth: false, description: "One row per doctor and clinic: `{ doctor, clinic, date, start_time, end_time }`. Clinics without timings, or with nothing free in the period, are left out.",
+    params: [qr("doctor", STR, "Doctor id, or up to 50 ids separated by commas"), q("days", INT, "Days to look ahead from today, 1-31. Default 14")],
 }));
 add("/slot/schedule", "get", op(T_SLOT, "Weekly timings per clinic and weekday (with breaks)", {
     auth: "Admin, SubAdmin, Clinic or Doctor",
@@ -431,11 +435,11 @@ add("/ear-test", "get", op(T_TEST, "List ear (PTA) tests", {
     params: [q("id", ID), q("user", ID, "Staff only"), q("status"), q("for_self", en("Yes", "No")), q("created_from", DATE), q("created_to", DATE), q("page", INT), q("limit", INT)],
 }));
 add("/ear-test", "post", op(T_TEST, "Start an ear test", {
-    description: "for_self = No registers the patient (name + mobile required) or reuses the account with that mobile.",
+    description: "for_self = No registers the patient (name + mobile required) or reuses the account with that mobile. All answers and reports of the session then belong to that person.",
     body: body({
         session_id: ID, for_self: en("Yes", "No"),
         name: d(STR, "for_self = No"), mobile: d(STR, "for_self = No"), gender: STR, dob: DATE, profession: STR, marital_status: STR,
-        address: STR, state: ID, city: STR, about_yourself: STR,
+        address: STR, state: ID, city: STR, about_yourself: STR, relation: d(STR, "for_self = No, e.g. Father"),
     }, ["session_id", "for_self"]),
 }));
 add("/ear-test/ear-update/{id}", "put", op(T_TEST, "Save one ear's results", {
@@ -454,6 +458,11 @@ add("/test-attempt", "get", op(T_TEST, "List questionnaire answers", {
 }));
 add("/test-attempt/{id}", "delete", op(T_TEST, "Delete an answer", { params: [p("id")] }));
 const RESP_Q = [q("keyword", STR, "Patient name / mobile / patient ID, or session code"), q("user", ID), q("test_name", ID, "Only sessions with answers to this questionnaire"), q("from", DATE), q("to", DATE)];
+add("/test-attempt/my-responses", "get", op(T_TEST, "Questionnaires of the logged-in user (app profile)", {
+    description: "Sessions taken by the user, and sessions someone else took for the user. `user` = account the test was taken from, `patient` = person tested (null when no details were given), `for_self` Yes | No, `relation`. Also questionnaires answered, HHIE and lifestyle group.",
+    params: PAGE,
+}));
+add("/test-attempt/my-responses/{id}", "get", op(T_TEST, "One session of the logged-in user: questions + answers, HHIE, hearing level, lifestyle group", { params: [p("id", "Test session id")] }));
 add("/test-attempt/responses", "get", op(T_TEST, "Questionnaire responses grouped by test session (admin)", {
     auth: STAFF, description: "Sessions with at least one answer, ear test or uploaded report, newest first. Each row: patient, questionnaires answered (with counts), HHIE, lifestyle group, hearing test / report flags.",
     params: [...RESP_Q, ...PAGE],
@@ -477,6 +486,69 @@ add("/test-question/filter", "get", op(T_TEST, "Product-suggestion filter questi
     auth: false, description: "With session_id: refreshes the session's report filters (saved only when changed) and returns the user's selections plus `hhie`. Cached 5 minutes; edits to questions / settings show at once.",
     params: [q("session_id", ID)],
 }));
+
+/* ---------- Speech therapy & language reports */
+const T_SPEECH = "Speech & language reports";
+const SEVERITY = en("Not assessed", "No concern", "Mild", "Moderate", "Severe");
+const SR_TYPE = en("language", "therapy");
+const SR_Q = [
+    q("type", SR_TYPE, "language = Language Assessment, therapy = one Speech Therapy session"),
+    q("source", en("auto", "upload", "staff"), "auto = made from the app questionnaire, upload = file from the patient, staff = written by a therapist"),
+    q("status", en("screening", "reviewed"), "screening = not checked by a therapist yet"),
+    q("user", ID, "One patient"), q("keyword", STR, "Patient name / mobile / patient ID, or report number"), q("from", DATE, "Report date from"), q("to", DATE, "Report date to"),
+];
+const SR_FIELDS = {
+    title: STR,
+    report_date: d(DATE, "Not in the future. Default: today, or the session date"),
+    person: { type: "object", description: "Printed on the report. Default: from the patient's account", properties: { name: STR, age: d(INT, "0-119"), gender: STR } },
+    diagnosis: STR,
+    recommendations: d(STR, "Advice, one point per line"),
+    test_used: d(STR, "language only"),
+    sections: d(arr({
+        type: "object", required: ["key"],
+        properties: { key: en("understanding", "expression", "speech_sounds", "fluency", "voice", "social", "swallowing", "development"), severity: SEVERITY, note: STR },
+    }), "language only. Areas that are not sent stay unchanged"),
+    therapy: {
+        type: "object", description: "therapy only",
+        properties: {
+            session_no: d(INT, "Default: next number of the patient"), session_date: d(DATE, "Default: today"), duration_min: d(INT, "1-600"), goals: STR, activities: STR,
+            progress_percent: d(INT, "0-100"), observations: STR, home_practice: STR, next_session: DATE,
+        },
+    },
+};
+const SR_DOCTOR = { doctor: d(ID, "Therapist / doctor on the report (admin only; empty string removes it). The clinic follows from the doctor") };
+const SR_VERSION = { updatedAt: d(DATETIME, "`updatedAt` of the report you loaded. Sends 409 when somebody changed it meanwhile") };
+const SR_NEW = { type: SR_TYPE, user: d(ID, "Patient") };
+const PDF_RESPONSE = { 200: { description: "PDF file", content: { "application/pdf": { schema: FILE } } }, default: { $ref: "#/components/responses/Error" } };
+add("/speech-report/mine", "get", op(T_SPEECH, "Reports of the logged-in user, newest first", { params: PAGE }));
+add("/speech-report/from-session", "post", op(T_SPEECH, "Language Assessment Report from the answers of the speech questionnaire", {
+    description: "Call it when the speech test is finished. Calling it again refreshes the report until a therapist has reviewed it. 422 when no speech question was answered.",
+    body: body({ session_id: d(ID, "Test session (own)"), person_name: d(STR, "Name, when the test was for someone else"), person_age: d(INT, "Age, when the test was for someone else") }, ["session_id"]),
+}));
+add("/speech-report/upload", "post", op(T_SPEECH, "Upload a report the patient already has", {
+    description: "At most 30 per hour.",
+    body: body({ type: SR_TYPE, title: STR, report_date: d(DATE, "Default today"), for_self: d(en("Yes", "No"), "Default Yes"), person_name: d(STR, "Required when for_self is No"), person_age: INT }, ["type", "file"], { multipart: true, files: { file: "PDF, JPG or PNG, at most 20 MB" } }),
+}));
+add("/speech-report", "get", op(T_SPEECH, "All reports (admin panel)", { auth: STAFF, params: [...SR_Q, ...PAGE] }));
+add("/speech-report", "post", op(T_SPEECH, "Write a report for a patient", { auth: ADMIN, body: body({ ...SR_NEW, ...SR_FIELDS, ...SR_DOCTOR }, ["type", "user"]) }));
+add("/speech-report/export", "get", op(T_SPEECH, "Export reports (Excel)", { auth: STAFF, params: SR_Q, responses: XLSX_RESPONSE }));
+add("/speech-report/next-session", "get", op(T_SPEECH, "Next therapy session number and the last goals of a patient", { auth: STAFF, params: [qr("user", ID)] }));
+add("/speech-report/{id}", "get", op(T_SPEECH, "One report", { description: "For the patient, staff, and doctors the patient has booked. `can_edit`, `can_delete` and `has_pdf` say what this account may do. `history` is sent to staff and doctors only.", params: [p("id")] }));
+add("/speech-report/{id}", "put", op(T_SPEECH, "Edit a report (marks it as reviewed)", {
+    auth: "Admin, SubAdmin or Doctor (own patients)", description: "Send only what changes. Every change is kept in `history`. The questionnaire result stays in `sections[].screening`.", params: [p("id")], body: body({ ...SR_FIELDS, ...SR_DOCTOR, ...SR_VERSION }),
+}));
+add("/speech-report/{id}", "delete", op(T_SPEECH, "Delete a report", { description: "Admin and SubAdmin: any. Doctor: reports he wrote. Patient: own upload that is not reviewed.", params: [p("id")] }));
+add("/speech-report/{id}/pdf", "get", op(T_SPEECH, "Report as PDF", { params: [p("id")], responses: PDF_RESPONSE }));
+add("/speech-report/{id}/pdf-link", "get", op(T_SPEECH, "Download link for the phone's browser", { description: "`data.path` is relative to this server and works for 10 minutes without a login.", params: [p("id")] }));
+add("/speech-report/pdf/{key}", "get", op(T_SPEECH, "Report as PDF with a key from pdf-link", { auth: false, params: [p("key", "Key from pdf-link")], responses: PDF_RESPONSE }));
+add("/doctor-panel/speech-reports", "get", op(T_SPEECH, "Reports of my patients", { auth: DOC, params: [...SR_Q, ...PAGE] }));
+add("/doctor-panel/speech-reports", "post", op(T_SPEECH, "Write a report for my patient", { auth: DOC, body: body({ ...SR_NEW, ...SR_FIELDS }, ["type", "user"]) }));
+add("/doctor-panel/speech-reports/export", "get", op(T_SPEECH, "Export reports of my patients (Excel)", { auth: DOC, params: SR_Q, responses: XLSX_RESPONSE }));
+add("/doctor-panel/speech-reports/next-session", "get", op(T_SPEECH, "Next therapy session number and the last goals of my patient", { auth: DOC, params: [qr("user", ID)] }));
+add("/doctor-panel/speech-reports/{id}", "get", op(T_SPEECH, "One report of my patient", { auth: DOC, params: [p("id")] }));
+add("/doctor-panel/speech-reports/{id}", "put", op(T_SPEECH, "Edit a report of my patient (not one of another doctor)", { auth: DOC, params: [p("id")], body: body({ ...SR_FIELDS, ...SR_VERSION }) }));
+add("/doctor-panel/speech-reports/{id}", "delete", op(T_SPEECH, "Delete a report I wrote", { auth: DOC, params: [p("id")] }));
+add("/doctor-panel/speech-reports/{id}/pdf", "get", op(T_SPEECH, "Report as PDF", { auth: DOC, params: [p("id")], responses: PDF_RESPONSE }));
 
 /* ---------- Suggestion questions */
 const T_SUG = "Suggestion questions";
@@ -514,6 +586,10 @@ const PRODUCT_BODY = body({
     variants: d(STR, "JSON array of variants (at least one, each with sku and price). Schema: see ProductVariant"),
     "variantImages{n}": d(arr(FILE), "Images for variant n (0-based), e.g. variantImages0, variantImages1"),
 }, ["title", "variants"], { multipart: true });
+add("/product/price-list", "get", op(T_SHOP, "Hearing aid models with prices, by price range", {
+    auth: false, params: [q("styles", STR, "Suitable styles, e.g. RIC,BTE. Sets `suits` on each model")],
+    description: "Ranges come from the settings of type `price_range`. Each range: { range, min, max, models: [{ product_id, variant_id, title, brand, ha_style, technology_level, noiseCancellation, rechargeable, warranty, color, image, price, suits }] }, cheapest first. `price` is the price charged in the cart.",
+}));
 add("/product", "get", op(T_SHOP, "Products", {
     auth: false,
     params: [q("id", ID), q("slug"), q("keyword"), q("category", ID), q("status", en("active", "inactive")), q("price_min", NUM), q("price_max", NUM),
@@ -665,7 +741,7 @@ module.exports = {
         ].join("\n\n"),
     },
     servers: [{ url: "/api/v1", description: "This server" }],
-    tags: [T_USER, "Admin", T_DOC, T_CLINIC, T_SLOT, T_BOOK, T_DP, T_RX, T_TEST, T_SUG, T_SHOP, T_CMS, T_MISC].map((name) => ({ name })),
+    tags: [T_USER, "Admin", T_DOC, T_CLINIC, T_SLOT, T_BOOK, T_DP, T_RX, T_TEST, T_SPEECH, T_SUG, T_SHOP, T_CMS, T_MISC].map((name) => ({ name })),
     components: {
         securitySchemes: { bearerAuth: { type: "http", scheme: "bearer", bearerFormat: "JWT" } },
         schemas: {

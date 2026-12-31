@@ -18,7 +18,12 @@ async function resolveAccount(decode) {
         return admin;
     }
     const user = await User.findOne({ _id: id });
-    if (user) return user;
+    if (user) {
+        // people added by someone else ("test for others") have no role: they are normal users,
+        // otherwise the `role === 'User'` limits would not apply to them
+        if (!user.role) user.role = 'User';
+        return user;
+    }
     const legacyAdmin = await Admin.findOne({ legacy_user_id: id, is_active: true });
     if (legacyAdmin) legacyAdmin.is_admin = true;
     return legacyAdmin;

@@ -3,6 +3,9 @@
  *   GET /test-attempt/responses            list of sessions with answers (paginated, filters)
  *   GET /test-attempt/responses/export     every answer as Excel rows
  *   GET /test-attempt/responses/:id        one session: all tests with question + answer, HHIE, group, filters, hearing levels
+ * App profile: the same for the logged-in user only
+ *   GET /test-attempt/my-responses         sessions taken by the user, or taken for the user by someone else
+ *   GET /test-attempt/my-responses/:id
  */
 const mongoose = require("mongoose");
 const moment = require("moment-timezone");
@@ -16,6 +19,7 @@ const UserOfflinePrescription = require("../models/UserOfflinePrescription");
 const SuggestionQuestionAttempt = require("../models/SuggestionQuestionAttempt");
 const Setting = require("../models/Setting");
 const { hhieForSessions, computeReport } = require("../services/testReport");
+const { sessionsOf, withPatients, canSee } = require("../services/sessions");
 const { ok, fail, serverError, getPaging, buildPagination, escapeRegex } = require("../utils/response");
 
 const TZ = "Asia/Kolkata";
@@ -37,13 +41,15 @@ async function activeSessionIds(match = {}) {
 /** Filters shared by the list and the export. */
 async function sessionFilter(q) {
     const f = {};
-    if (q.user && isId(q.user)) f.user = new mongoose.Types.ObjectId(String(q.user));
+    const and = [];
+    if (q.user && isId(q.user)) and.push(await sessionsOf(q.user));
     if (q.keyword) {
         const kw = escapeRegex(q.keyword);
         const users = await User.find({ $or: [{ name: { $regex: kw, $options: "i" } }, { mobile: { $regex: kw, $options: "i" } }, { custom_request_id: { $regex: kw, $options: "i" } }] })
             .select("_id").limit(500).lean();
-        const or = [{ user: { $in: users.map((u) => u._id) } }, { session_id: { $regex: kw, $options: "i" } }];
-        f.$or = or;
+        const ids = users.map((u) => u._id);
+        const older = await MedicalTest.distinct("session_id", { patient: { $in: ids } });
+        and.push({ $or: [{ user: { $in: ids } }, { patient: { $in: ids } }, { _id: { $in: older } }, { session_id: { $regex: kw, $options: "i" } }] });
     }
     if (q.from || q.to) {
         f.createdAt = {};
@@ -53,7 +59,8 @@ async function sessionFilter(q) {
     }
     // only sessions where something was answered (empty "start test" sessions are skipped)
     const testMatch = q.test_name && isId(q.test_name) ? { test_name: new mongoose.Types.ObjectId(String(q.test_name)) } : null;
-    f._id = { $in: testMatch ? await TestAttempt.distinct("session_id", testMatch) : await activeSessionIds() };
+    and.push({ _id: { $in: testMatch ? await TestAttempt.distinct("session_id", testMatch) : await activeSessionIds() } });
+    f.$and = and;
     return f;
 }
 
@@ -91,28 +98,50 @@ async function summaries(sessionIds) {
     };
 }
 
+async function sendList(res, query, userFields) {
+    const { page, perPage, skip } = getPaging(query, 25);
+    const f = await sessionFilter(query);
+    const [totalDocs, found] = await Promise.all([
+        UserTest.countDocuments(f),
+        UserTest.find(f).populate("user", userFields).sort({ updatedAt: -1 }).skip(skip).limit(perPage).lean(),
+    ]);
+    const [rows, sum] = await Promise.all([withPatients(found, userFields), summaries(found.map((r) => r._id))]);
+    const data = rows.map((r) => ({
+        _id: r._id, code: r.session_id, user: r.user, patient: r.patient, for_self: r.for_self, relation: r.relation ?? null,
+        createdAt: r.createdAt, updatedAt: r.updatedAt, filters_count: (r.filters || []).length, ...sum(r._id),
+    }));
+    return ok(res, data, "Questionnaire responses", { pagination: buildPagination(page, perPage, totalDocs) });
+}
+
+/** user = account the test was taken from, patient = person who was tested (null: someone else, no details). */
 exports.list = async (req, res) => {
     try {
-        const { page, perPage, skip } = getPaging(req.query, 25);
-        const f = await sessionFilter(req.query);
-        const [totalDocs, rows] = await Promise.all([
-            UserTest.countDocuments(f),
-            UserTest.find(f).populate("user", USER_FIELDS).sort({ updatedAt: -1 }).skip(skip).limit(perPage).lean(),
-        ]);
-        const sum = await summaries(rows.map((r) => r._id));
-        const data = rows.map((r) => ({ _id: r._id, code: r.session_id, user: r.user, createdAt: r.createdAt, updatedAt: r.updatedAt, filters_count: (r.filters || []).length, ...sum(r._id) }));
-        return ok(res, data, "Questionnaire responses", { pagination: buildPagination(page, perPage, totalDocs) });
+        return await sendList(res, req.query, USER_FIELDS);
     } catch (err) {
         return serverError(res, err);
     }
 };
 
-exports.detail = async (req, res) => {
+exports.mine = async (req, res) => {
+    try {
+        const { page, perPage } = req.query;
+        return await sendList(res, { page, perPage, user: String(req.user._id) }, "name");
+    } catch (err) {
+        return serverError(res, err);
+    }
+};
+
+exports.detail = (req, res) => sendDetail(req, res, USER_FIELDS + " address");
+exports.myDetail = (req, res) => sendDetail(req, res, "name");
+
+async function sendDetail(req, res, userFields) {
     try {
         const { id } = req.params;
         if (!isId(id)) return fail(res, "Invalid session id");
-        const session = await UserTest.findById(id).populate("user", USER_FIELDS + " address").lean();
-        if (!session) return fail(res, "Session not found", 404);
+        const found = await UserTest.findById(id).populate("user", userFields).lean();
+        // the same answer for a missing and for somebody else's session
+        if (!found || !(await canSee(found, req.user))) return fail(res, "Session not found", 404);
+        const [session] = await withPatients([found], userFields);
         const sid = session._id;
 
         const [attempts, group, report, uploads, suggestions] = await Promise.all([
@@ -150,6 +179,9 @@ exports.detail = async (req, res) => {
             _id: session._id,
             code: session.session_id,
             user: session.user,
+            patient: session.patient,
+            for_self: session.for_self,
+            relation: session.relation ?? null,
             createdAt: session.createdAt,
             updatedAt: session.updatedAt,
             tests: [...tests.values()],
@@ -169,12 +201,12 @@ exports.detail = async (req, res) => {
     } catch (err) {
         return serverError(res, err);
     }
-};
+}
 
 exports.exportXlsx = async (req, res) => {
     try {
         const f = await sessionFilter(req.query);
-        const sessions = await UserTest.find(f).populate("user", USER_FIELDS).sort({ updatedAt: -1 }).limit(5000).lean();
+        const sessions = await withPatients(await UserTest.find(f).populate("user", USER_FIELDS).sort({ updatedAt: -1 }).limit(5000).lean(), USER_FIELDS);
         const ids = sessions.map((s) => s._id);
         const byId = new Map(sessions.map((s) => [String(s._id), s]));
         const [attempts, hhie] = await Promise.all([
@@ -188,9 +220,10 @@ exports.exportXlsx = async (req, res) => {
             return {
                 "S.No": i + 1,
                 "Session": s?.session_id || String(a.session_id),
-                "Patient ID": s?.user?.custom_request_id || "",
-                "Name": s?.user?.name || "",
-                "Mobile": s?.user?.mobile || "",
+                "Patient ID": s?.patient?.custom_request_id || "",
+                "Name": s?.patient?.name || (s?.for_self === "No" ? "Someone else" : ""),
+                "Mobile": s?.patient?.mobile || "",
+                "Answered from account": s?.for_self === "No" ? [s?.user?.name, s?.user?.mobile].filter(Boolean).join(" ") : "",
                 "Test": a.test_name?.title ?? a.test_title ?? "",
                 "Question": a.question?.question ?? a.question_text ?? "",
                 "Answer": a.answerText ?? "",

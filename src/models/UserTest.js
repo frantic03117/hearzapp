@@ -16,9 +16,26 @@ const keyValueSchema = new Schema({
     }
 }, { _id: false });
 const schema = new Schema({
+    // the account the test is taken from
     user: {
         type: Schema.Types.ObjectId,
         ref: "User"
+    },
+    // the person who is tested, when it is someone else ("For others")
+    patient: {
+        type: Schema.Types.ObjectId,
+        ref: "User",
+        default: null
+    },
+    for_self: {
+        type: String,
+        enum: ['Yes', 'No'],
+        default: "Yes"
+    },
+    relation: {
+        type: String,
+        trim: true,
+        maxlength: 50
     },
     session_id: {
         type: String,
@@ -27,5 +44,7 @@ const schema = new Schema({
     },
     filters: [keyValueSchema]
 }, { timestamps: true });
+schema.index({ user: 1, updatedAt: -1 });
+schema.index({ patient: 1, updatedAt: -1 });
 
 module.exports = new model('UserTest', schema);

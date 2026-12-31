@@ -11,6 +11,7 @@ const UserTest = require("../models/UserTest");
 const Setting = require("../models/Setting");
 const UserOfflinePrescription = require("../models/UserOfflinePrescription");
 const { mergePoints, earAverage } = require("./audiology");
+const { forEar, recommend } = require("./recommendation");
 const { remember } = require("../utils/memoCache");
 
 const toObjectId = (v) => (mongoose.isValidObjectId(v) ? new mongoose.Types.ObjectId(String(v)) : v);
@@ -35,16 +36,16 @@ function answerScore(text) {
     return null;
 }
 
+/** The questionnaire the app asks as HHIE. Its title is "Audiology", so it can't be found by name. */
+const APP_HHIE_TEST_ID = "6932d791891ce7df3a23789e";
+
 /** The HHIE test (a Setting used as test_name). Override with HHIE_TEST_ID in .env. Cached 10 min. */
 async function hhieTest() {
-    if (process.env.HHIE_TEST_ID && mongoose.isValidObjectId(process.env.HHIE_TEST_ID)) {
-        return remember("questions", "hhie-test-env", 10 * 60 * 1000, async () => {
-            const t = await Setting.findById(process.env.HHIE_TEST_ID).select("title").lean();
-            if (!t) return null;
-            return { _id: t._id, title: t.title, total: await TestQuestion.countDocuments({ test_name: t._id }) };
-        });
-    }
     return remember("questions", "hhie-test", 10 * 60 * 1000, async () => {
+        for (const id of [process.env.HHIE_TEST_ID, APP_HHIE_TEST_ID]) {
+            const t = id && mongoose.isValidObjectId(id) ? await Setting.findById(id).select("title").lean() : null;
+            if (t) return { _id: t._id, title: t.title, total: await TestQuestion.countDocuments({ test_name: t._id }) };
+        }
         const ids = await TestQuestion.distinct("test_name");
         const t = await Setting.findOne({ _id: { $in: ids }, title: { $regex: "hhie|handicap", $options: "i" } }).select("title").lean();
         if (!t) return null;
@@ -93,16 +94,12 @@ async function hhieForSessions(sessionIds) {
 const hhieForSession = async (sessionId) => (await hhieForSessions([sessionId])).get(String(sessionId));
 
 /* ------------------------------------------------------------------ hearing level */
-const getHearingLossCategory = (avgDb) => {
-    // continuous ranges (40.5 dB used to fall between 40 and 41 and come out "Unknown")
-    if (avgDb >= -10 && avgDb <= 40) return { degree: "Mild to Moderate", ha_style: ["RIC"], ha_style_suggestion: "RIC with dome" };
-    if (avgDb > 40 && avgDb <= 55) return { degree: "Moderate to Severe", ha_style: ["RIC"], ha_style_suggestion: "Custom RIC/RIC with mould" };
-    if (avgDb > 55 && avgDb <= 70) return { degree: "Moderate to Moderately Severe", ha_style: ["BTE"], ha_style_suggestion: "BTE with mould" };
-    if (avgDb > 70 && avgDb <= 85) return { degree: "Moderate to Severe", ha_style: ["IIC", "CIC", "ITC"], ha_style_suggestion: "IIC/CIC/ITC" };
-    if (avgDb > 85 && avgDb <= 120) return { degree: "Moderately Severe to Profound", ha_style: ["BTE"], ha_style_suggestion: "UP/SP BTE with mould" };
-    return { degree: "Unknown", ha_style_suggestion: "Not specified" };
+/** Degree and suitable styles of one level. The rules are in services/recommendation.js. */
+const getHearingLossCategory = (db) => {
+    const e = forEar(db);
+    return e ? { degree: e.degree, ha_style: e.styles, ha_style_suggestion: e.fitting ?? "No hearing aid needed" } : NOT_TESTED;
 };
-const NOT_TESTED = { degree: "Not tested", ha_style_suggestion: "Not specified" };
+const NOT_TESTED = { degree: "Not tested", ha_style: [], ha_style_suggestion: "Not specified" };
 
 /** Per-ear level: in-app tone test first, then RT / LT of an uploaded report. */
 function hearingLevels(tests, report) {
@@ -118,7 +115,7 @@ function hearingLevels(tests, report) {
     }
     const known = [left, right].filter((v) => v !== null);
     const average = known.length ? Math.round((known.reduce((x, y) => x + y, 0) / known.length) * 10) / 10 : 0;
-    return { left, right, average, source };
+    return { left, right, average, source, points: { left: mergePoints(...tests.map((t) => t.left_ear)), right: mergePoints(...tests.map((t) => t.right_ear)) } };
 }
 
 /* ------------------------------------------------------------------ lifestyle group */
@@ -138,17 +135,35 @@ function groupNumberOf(groupDoc) {
 }
 
 /* ------------------------------------------------------------------ report */
+/** Full years, null when the date is missing or impossible. */
+function ageOf(dob) {
+    if (!dob) return null;
+    const d = new Date(dob);
+    const now = new Date();
+    let age = now.getFullYear() - d.getFullYear();
+    if (now < new Date(now.getFullYear(), d.getMonth(), d.getDate())) age--;
+    return age >= 0 && age < 120 ? age : null;
+}
+
 /** Everything about a session, read with parallel queries. */
 async function computeReport(sessionId) {
     const sid = toObjectId(sessionId);
-    const [hhie, groupAttempt, tests, report] = await Promise.all([
+    const [hhie, groupAttempt, tests, report, session] = await Promise.all([
         hhieForSession(sessionId),
         GroupQuestionAttempts.findOne({ session_id: sid }).sort({ updatedAt: -1 }).populate("group", "title media_value").lean(),
         MedicalTest.find({ session_id: sid }).sort({ createdAt: 1 }).select("left_ear right_ear").lean(),
         UserOfflinePrescription.findOne({ session_id: sid }).sort({ createdAt: -1 }).select("hl_degree left_ear_db right_ear_db").lean(),
+        UserTest.findOne({ _id: sid }).select("user patient for_self").populate("user patient", "dob").lean(),
     ]);
     const levels = hearingLevels(tests, report);
-    const hearingCategory = getHearingLossCategory(levels.average);
+    const hearingCategory = levels.source === "none" ? NOT_TESTED : getHearingLossCategory(levels.average);
+    const person = session?.patient ?? (session?.for_self === "No" ? null : session?.user);
+    const recommendation = recommend({
+        left: { db: levels.left, points: levels.points.left },
+        right: { db: levels.right, points: levels.points.right },
+        hhie,
+        age: ageOf(person?.dob),
+    });
     const groupDoc = groupAttempt?.group || null;
     const groupNumber = groupNumberOf(groupDoc);
     const groupFilters = groupNumber ? GROUP_FILTERS[groupNumber] || {} : {};
@@ -156,8 +171,8 @@ async function computeReport(sessionId) {
 
     const filters = [
         { key_name: "degree", key_value: hearingCategory.degree },
-        { key_name: "ha_style", key_value: hearingCategory.ha_style },
-        { key_name: "ha_style_suggestion", key_value: hearingCategory.ha_style_suggestion },
+        { key_name: "ha_style", key_value: recommendation.styles },
+        { key_name: "ha_style_suggestion", key_value: recommendation.fitting ?? (recommendation.tested ? "No hearing aid needed" : "Not specified") },
         { key_name: "average_decibel", key_value: levels.average },
         { key_name: "handicap_score", key_value: handicapScore },
         { key_name: "hhie_category", key_value: hhie?.category ?? "Not answered" },
@@ -176,6 +191,14 @@ async function computeReport(sessionId) {
         averageDecibal: levels.average,
         hearingSource: levels.source,
         hearingCategory,
+        recommendation: {
+            ...recommendation,
+            group: groupDoc ? groupDoc.title : null,
+            technology_level: groupFilters.technology_level ?? null,
+            noiseCancellation: groupFilters.noiseCancellation ?? null,
+            wind_noise: groupFilters.wind_noise ?? null,
+            price_range: groupFilters.price_range ?? null,
+        },
         separate_category: {
             leftEar: { averageDecibal: levels.left ?? 0, available: levels.left !== null, category: levels.left !== null ? getHearingLossCategory(levels.left) : NOT_TESTED },
             rightEar: { averageDecibal: levels.right ?? 0, available: levels.right !== null, category: levels.right !== null ? getHearingLossCategory(levels.right) : NOT_TESTED },

@@ -246,6 +246,23 @@ exports.get_slot = async (req, res) => {
     }
 };
 
+/**
+ * GET /slot/next?doctor=<id,id>&days=14  — first free time of each doctor at each clinic (app: clinic list, calendar).
+ * Clinics where the doctor has no timings, or nothing free in that period, are left out.
+ */
+exports.next_free = async (req, res) => {
+    try {
+        const doctors = [...new Set(String(req.query.doctor || "").split(","))].filter((d) => S.isId(d) && d.length === 24).slice(0, 50);
+        if (!doctors.length) return res.status(400).json({ success: 0, message: "doctor is required", data: [] });
+        const days = Math.min(Math.max(parseInt(req.query.days, 10) || 14, 1), 31);
+        const found = await Promise.all(doctors.map((d) => S.nextFree(d, days)));
+        return res.json({ success: 1, message: "Next free times", data: found.flat() });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).json({ success: 0, message: "Server error", data: [] });
+    }
+};
+
 /** POST /slot/holiday  body { date, doctor?, clinic? } — no clinic = leave at every clinic. */
 exports.mark_holiday = async (req, res) => {
     try {

@@ -75,7 +75,10 @@ exports.get_setting = async (req, res) => {
 
         const paged = req.query.page !== undefined || req.query.perPage !== undefined;
         const totalDocs = await Setting.countDocuments(fdata);
-        let query = Setting.find(fdata).populate('parent', 'title media_value type').sort(paged ? { type: 1, createdAt: -1 } : { createdAt: 1 });
+        let query = Setting.find(fdata).sort(paged ? { type: 1, createdAt: -1 } : { createdAt: 1 });
+        // The panel shows the parent's name. The app compares `parent` with an id, so the full list keeps the plain id
+        // (an object here hid the "View Difficulties" list).
+        if (paged) query = query.populate('parent', 'title media_value type');
         let page = 1, perPage = totalDocs || 1;
         if (paged) {
             page = Math.max(parseInt(req.query.page, 10) || 1, 1);

@@ -31,6 +31,7 @@ const schema = new Schema({
 
 const { invalidateOnWrite } = require("../utils/memoCache");
 schema.index({ type: 1, createdAt: 1 });
+schema.index({ parent: 1, createdAt: 1 }); // difficulties of a lifestyle group
 invalidateOnWrite(schema, "questions"); // question options come from settings
 
 module.exports = new model('Setting', schema);
