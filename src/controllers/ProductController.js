@@ -4,6 +4,9 @@ const Product = require("../models/Product");
 const Setting = require("../models/Setting");
 const UserTest = require("../models/UserTest");
 const VariantKey = require("../models/VariantKey");
+const { OTHER_TYPES, isHearingAid, derived, productPhoto, parseRange, priceRanges, priceQuery } = require("../services/products");
+
+const STAFF = ["Admin", "SubAdmin", "Employee"];
 async function generateUniqueSlug(name) {
     const baseSlug = name
         .toLowerCase()
@@ -84,7 +87,8 @@ function productFields(body) {
                     if (clean[n] !== undefined && clean[n] !== "") clean[n] = Number(clean[n]);
                     else delete clean[n];
                 }
-                return clean;
+                if (clean.channels !== undefined && !Number.isFinite(Number(clean.channels || NaN))) delete clean.channels;
+                return { ...clean, ...derived(clean) };
             })
             : variants;
     }
@@ -164,8 +168,18 @@ exports.getProducts = async (req, res) => {
                 { "variants.sku": { $regex: kw, $options: "i" } }
             ];
         }
-        if (req.query.status === "active") fdata["isActive"] = true;
-        if (req.query.status === "inactive") fdata["isActive"] = false;
+        // hidden products and variants are only for the admin panel
+        const staff = STAFF.includes(req.user?.role);
+        if (!staff) fdata["isActive"] = { $ne: false };
+        else if (req.query.status === "active") fdata["isActive"] = { $ne: false };
+        else if (req.query.status === "inactive") fdata["isActive"] = false;
+        if (req.query.type) {
+            const types = String(req.query.type).split(",").map((x) => x.trim()).filter(Boolean).slice(0, 10);
+            // older products ("gadget") are hearing aids
+            fdata["product_type"] = types.some(isHearingAid)
+                ? { $nin: OTHER_TYPES.filter((t) => !types.includes(t)) }
+                : { $in: types };
+        }
         if (req.query.category && mongoose.Types.ObjectId.isValid(req.query.category)) fdata["category"] = req.query.category;
 
         // ----- ALLOWED VARIANT KEYS -----
@@ -196,17 +210,7 @@ exports.getProducts = async (req, res) => {
 
                 const value = parsedFilters[key];
 
-                // PRICE RANGE
-                if (key === "price_range" && typeof value === "string") {
-                    const [minStr, maxStr] = value.split("-");
-                    const min = parseInt(minStr.trim());
-                    const max = parseInt(maxStr.trim());
-
-                    if (!isNaN(min) && !isNaN(max)) {
-                        variantFilter.price = { $gte: min, $lte: max };
-                    }
-                    return;
-                }
+                if (key === "price_range") return; // below
 
                 // ARRAY (an empty one means no filter)
                 if (Array.isArray(value) && !value.length) return;
@@ -225,41 +229,16 @@ exports.getProducts = async (req, res) => {
 
                 variantFilter[key] = value;
             });
-            if (parsedFilters.price_range) {
-
-                let ranges = parsedFilters.price_range;
-
-                // Case 1: comma-separated string → convert to array
-                if (typeof ranges === "string" && ranges.includes(",")) {
-                    ranges = ranges.split(",").map(r => r.trim());
-                }
-
-                // Case 2: single string → convert to array of one item
-                if (typeof ranges === "string") {
-                    ranges = [ranges];
-                }
-
-                // Now ranges is ALWAYS an array
-                let orConditions = [];
-
-                ranges.forEach(range => {
-                    if (!range.includes("-")) return; // skip invalid
-
-                    const [minStr, maxStr] = range.split("-");
-                    const min = parseInt(minStr.trim());
-                    const max = parseInt(maxStr.trim());
-
-                    if (!isNaN(min) && !isNaN(max)) {
-                        orConditions.push({ price: { $gte: min, $lte: max } });
-                    }
-                });
-
-                // Apply OR condition only if at least one valid range
-                if (orConditions.length > 0) {
-                    variantFilter.$or = orConditions;
-                }
+            // "71000-150000", several with commas or as a list. The price per hearing aid counts, also for pairs.
+            const wanted = []
+                .concat(parsedFilters.price_range ?? [])
+                .flatMap((r) => String(r).split(","))
+                .map(parseRange)
+                .filter(Boolean);
+            if (wanted.length) {
+                const known = priceRanges(await Setting.find({ type: "price_range" }).select("media_value title").lean());
+                variantFilter.$or = wanted.flatMap((w) => priceQuery(known.find((k) => k.range === w.range) ?? { from: w.min, max: w.max }).$or);
             }
-
         }
 
 
@@ -276,6 +255,7 @@ exports.getProducts = async (req, res) => {
             const session = await UserTest.findOne({ _id: session_id }).lean();
 
             if (session && Array.isArray(session.filters)) {
+                if (!req.query.type) fdata["product_type"] = { $nin: OTHER_TYPES };
                 session.filters.forEach((f) => {
                     if (!f.key_name || !f.key_value) return;
                     if (!allowedKeySet.has(f.key_name)) return;
@@ -289,13 +269,15 @@ exports.getProducts = async (req, res) => {
 
                     // 🔹 Case 2: array → use $in
                     if (Array.isArray(value) && !value.length) return;
+                    // the style must fit; for the others a product without this detail is not left out
+                    const unknown = f.key_name === "ha_style" ? [] : [null, ""];
                     if (Array.isArray(value)) {
-                        variantFilter[f.key_name] = { $in: value };
+                        variantFilter[f.key_name] = { $in: [...value, ...unknown] };
                         return;
                     }
 
                     // 🔹 Case 3: normal string → direct match
-                    variantFilter[f.key_name] = value;
+                    variantFilter[f.key_name] = unknown.length ? { $in: [value, ...unknown] } : value;
                 });
             }
 
@@ -303,6 +285,7 @@ exports.getProducts = async (req, res) => {
 
 
         // ----- APPLY VARIANT FILTER -----
+        if (!staff) variantFilter.isActive = { $ne: false };
         if (Object.keys(variantFilter).length > 0) {
             fdata["variants"] = { $elemMatch: variantFilter };
         }
@@ -319,10 +302,11 @@ exports.getProducts = async (req, res) => {
         // ----- FETCH PRODUCTS -----
         const products = await Product.find(fdata)
             .populate("category")
-            .sort({ createdAt: -1 })
+            .sort({ createdAt: -1, _id: -1 })
             .skip(skip)
             .limit(limit)
             .lean();
+        if (!staff) for (const p of products) p.variants = (p.variants || []).filter((v) => v.isActive !== false);
 
 
         // ----- ADD WISHLIST FLAG -----
@@ -334,7 +318,7 @@ exports.getProducts = async (req, res) => {
                 cart_status: "Wishlist",
             });
 
-            const wishIds = wishlisted.map((w) => w.product.toString());
+            const wishIds = wishlisted.map((w) => String(w.product));
 
             productsWithWishlist = products.map((prod) => ({
                 ...prod,
@@ -364,48 +348,71 @@ exports.getProducts = async (req, res) => {
 
 
 /**
- * GET /product/price-list?styles=RIC,BTE
+ * GET /product/price-list?styles=RIC,BTE&db=62
  * Every active hearing aid model with its price, in the price ranges of the settings ("price_range").
- * A price between two ranges belongs to the lower one. `suits` = its style is one of `styles` (null when unknown).
+ * The price per hearing aid decides the range, so a pair stands next to the same model sold alone.
+ * Styles with the same level, pack and price are one entry (`styles`).
+ * `suits` = one of the styles is suitable and `db` (the worse ear) lies in the fitting range (null when unknown).
  */
 exports.priceList = async (req, res) => {
     try {
-        const styles = String(req.query.styles ?? "").split(",").map((x) => x.trim().toUpperCase()).filter(Boolean).slice(0, 10);
+        const wanted = String(req.query.styles ?? "").split(",").map((x) => x.trim().toUpperCase()).filter(Boolean).slice(0, 10);
+        if (wanted.includes("ITC") && !wanted.includes("ITE")) wanted.push("ITE"); // the larger custom model
+        const level = Number.parseFloat(req.query.db);
         const [products, settings] = await Promise.all([
-            Product.find({ isActive: { $ne: false } }).select("title brand variants").limit(2000).lean(),
+            Product.find({ isActive: { $ne: false }, product_type: { $nin: OTHER_TYPES } }).select("title brand variants").limit(2000).lean(),
             Setting.find({ type: "price_range", isActive: { $ne: false } }).select("media_value title").lean(),
         ]);
-        const ranges = settings
-            .map((x) => String(x.media_value ?? x.title ?? "").match(/^\s*(\d+)\s*-\s*(\d+)\s*$/))
-            .filter(Boolean)
-            .map((m) => ({ range: `${m[1]}-${m[2]}`, min: Number(m[1]), max: Number(m[2]), models: [] }))
-            .sort((a, b) => a.min - b.min);
-        if (!ranges.length) ranges.push({ range: null, min: 0, max: null, models: [] });
+        const ranges = priceRanges(settings).map((r) => ({ ...r, models: [] }));
+        if (!ranges.length) ranges.push({ range: null, min: 0, max: null, from: 0, below: Infinity, models: [] });
 
         for (const p of products) {
+            const entries = new Map();
+            const photo = productPhoto(p);
             for (const v of p.variants || []) {
                 if (v.isActive === false || !(Number(v.price) > 0)) continue;
+                const { pieces, price_per_aid, fitting_min, fitting_max } = derived(v);
+                const strengthFits = !Number.isFinite(level) || fitting_max === null || (level >= fitting_min && level <= fitting_max);
                 const style = v.ha_style ? String(v.ha_style).trim() : null;
-                const target = [...ranges].reverse().find((r) => v.price >= r.min) ?? ranges[0];
-                target.models.push({
+                const suits = !wanted.length || !style
+                    ? null
+                    : wanted.includes(style.toUpperCase()) && strengthFits;
+                const key = v.model_level ? [v.model_level, v.pack, v.price, v.fitting_range, v.color].join("|") : String(v._id);
+                const same = entries.get(key);
+                if (same) {
+                    if (style && !same.styles.includes(style)) same.styles.push(style);
+                    if (suits && !same.suits) Object.assign(same, { suits, variant_id: v._id });
+                    continue;
+                }
+                entries.set(key, {
                     product_id: p._id,
                     variant_id: v._id,
                     title: p.title,
+                    name: v.name || null,
+                    model_level: v.model_level || null,
                     brand: v.brand || p.brand || null,
-                    ha_style: style,
+                    styles: style ? [style] : [],
                     technology_level: v.technology_level || null,
                     noiseCancellation: v.noiseCancellation || null,
                     rechargeable: v.rechargeable || null,
+                    fitting_range: v.fitting_range || null,
                     warranty: v.warranty || null,
                     color: v.color || null,
-                    image: v.images?.[0] || null,
+                    image: v.images?.[0] || photo,
+                    pack: v.pack || null,
+                    pieces,
                     price: v.price,
-                    suits: styles.length && style ? styles.includes(style.toUpperCase()) : null,
+                    price_per_aid,
+                    suits,
                 });
             }
+            for (const entry of entries.values()) {
+                const target = ranges.find((r) => entry.price_per_aid < r.below) ?? ranges[ranges.length - 1];
+                target.models.push({ ...entry, ha_style: entry.styles.join(", ") || null });
+            }
         }
-        for (const r of ranges) r.models.sort((a, b) => a.price - b.price || String(a.title).localeCompare(String(b.title)));
-        return res.json({ success: 1, message: "Hearing aids by price", data: ranges });
+        for (const r of ranges) r.models.sort((a, b) => a.price_per_aid - b.price_per_aid || String(a.title).localeCompare(String(b.title)));
+        return res.json({ success: 1, message: "Hearing aids by price", data: ranges.map(({ from, below, ...r }) => r) });
     } catch (err) {
         console.error("priceList error:", err);
         return res.status(500).json({ success: 0, message: "Internal server error", data: [] });

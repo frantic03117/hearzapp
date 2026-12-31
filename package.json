@@ -7,7 +7,8 @@
     "start": "nodemon hearzapp.js",
     "create-admin": "node scripts/create-admin.js",
     "restore-admins": "node scripts/restore-admins.js",
-    "check-swagger": "node scripts/check-swagger.js"
+    "check-swagger": "node scripts/check-swagger.js",
+    "seed-products": "node scripts/seed-products.js"
   },
   "author": "",
   "license": "ISC",

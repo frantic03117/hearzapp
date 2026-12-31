@@ -163,6 +163,10 @@ exports.user_sessions = async (req, res) => {
 
 const FILTER_TEST_ID = "68d27b4b8d7d13e9544f6d10"; // product-suggestion filter questions
 const WANTED_FILTER_KEYS = ["ha_style", "noiseCancellation", "price_range", "technology_level", "wind_noise"];
+// used when the filter questions are not set up; the options are the settings of the same type
+const DEFAULT_FILTERS = [
+    ["price_range", "Price per hearing aid"], ["brand", "Brand"], ["ha_style", "Hearing aid style"], ["technology_level", "Technology level"], ["rechargeable", "Rechargeable"],
+].map(([key, question]) => ({ question, option_key: { key } }));
 const FILTER_TITLES = { price_range: "Price range", ha_style: "Hearing Aid Style", noiseCancellation: "Noise Cancellation" };
 
 /**
@@ -191,7 +195,8 @@ exports.product_suggestion_filter_question = async (req, res) => {
             sessionFilters = userTest?.filters || [];
         }
 
-        const questions = await questionsP;
+        const saved = await questionsP;
+        const questions = saved.length ? saved : DEFAULT_FILTERS;
         const questionKeys = questions.map((q) => q.option_key?.key).filter(Boolean);
         const extraKeys = sessionFilters.map((f) => f.key_name).filter((k) => !questionKeys.includes(k));
         const allKeys = [...new Set([...questionKeys, ...extraKeys])];
@@ -201,6 +206,7 @@ exports.product_suggestion_filter_question = async (req, res) => {
             : [];
         const byKey = new Map();
         for (const st of settings) (byKey.get(st.type) || byKey.set(st.type, []).get(st.type)).push(st);
+        byKey.get("price_range")?.sort((a, b) => parseInt(a.media_value, 10) - parseInt(b.media_value, 10));
         const selected = (key) => sessionFilters.find((f) => f.key_name === key)?.key_value ?? null;
 
         const formattedResp = questions.map((q) => {

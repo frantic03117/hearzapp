@@ -1,5 +1,6 @@
 const Cart = require('../models/Cart');
 const Product = require('../models/Product');
+const { productPhoto } = require('../services/products');
 // Add item to cart
 exports.addToCart = async (req, res) => {
     try {
@@ -67,6 +68,9 @@ exports.getCartItems = async (req, res) => {
             const product = await Product.findById(item.product).lean();
             if (!product) return { ...item, product: null };
             const variant = product.variants.find(v => v._id.toString() === String(item.variant));
+            if (!variant) return { ...item, product: { ...product, variants: [] } }; // removed from the shop
+            const photo = productPhoto(product);
+            if (!variant.images?.length && photo) variant.images = [photo];
             return {
                 ...item,
                 product: {

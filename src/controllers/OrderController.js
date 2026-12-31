@@ -7,6 +7,7 @@ exports.create_order = async (req, res) => {
         const user_id = req.user._id;
         const fdata = {
             is_ordered: "Pending",
+            cart_status: { $ne: "Wishlist" }, // the wishlist is saved in the same collection
             user: user_id
         }
         const carts = await Cart.find(fdata);

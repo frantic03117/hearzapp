@@ -17,6 +17,20 @@ const variantSchema = new Schema({
     weight: { type: String },                  // e.g., "50g"
     warranty: { type: String },                // e.g., "1 year"
     inBoxContents: { type: [String] },         // e.g., ["Charging Case", "Cable", "Ear Tips"]
+    // ---- hearing aid data of the manufacturers' price lists
+    name: { type: String },                    // text of this choice, e.g. "Level 7 · 2 hearing aids + charger"
+    model_level: { type: String },             // manufacturer's level or model, e.g. "440", "7", "SP"
+    technology_level: { type: String },        // Basic, Advance, Premium, World's Best
+    channels: { type: Number },
+    fitting_range: { type: String },           // e.g. "10 – 115 dB"
+    battery: { type: String },                 // e.g. "Lithium-ion", "Size 312"
+    pack: { type: String },                    // starts with the number of hearing aids: "2 hearing aids + charger"
+    price_list: { type: String },              // where the price comes from
+    // worked out from pack, price and fitting_range when saving (services/products.js)
+    pieces: { type: Number },
+    price_per_aid: { type: Number },
+    fitting_min: { type: Number },
+    fitting_max: { type: Number },
     price: { type: Number },
     discountPrice: { type: Number },           // optional discount
     stock: { type: Number, default: 0 },
@@ -40,9 +54,10 @@ const schema = new Schema({
     title: {
         type: String
     },
+    // "Hearing aid", "CROS system", "Charger", "Accessory", "Care and batteries" (services/products.js)
     product_type: {
         type: String,
-        default: "gadget"
+        default: "Hearing aid"
     },
     category: [{
         type: Schema.Types.ObjectId,
@@ -59,6 +74,9 @@ const schema = new Schema({
     specifications: [specSchema],
     brand: { type: String },
     tags: [String],
+    price_list: { type: String },
+    seed_key: { type: String },                // set by scripts/seed-products.js, so running it again finds the product
     isActive: { type: Boolean, default: true },
 }, { timestamps: true });
+schema.index({ seed_key: 1 }, { unique: true, partialFilterExpression: { seed_key: { $type: "string" } } });
 module.exports = new model('Product', schema);

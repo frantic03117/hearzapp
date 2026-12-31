@@ -616,12 +616,14 @@ const VARIANT = {
     properties: {
         _id: d(ID, "Existing variant (updates)"), sku: STR, price: NUM, discountPrice: NUM, stock: INT, isActive: BOOL, color: STR, ha_style: STR, brand: STR,
         connectivity: STR, rechargeable: STR, batteryLife: STR, chargingType: STR, noiseCancellation: STR, microphone: STR, waterResistance: STR,
-        compatibility: arr(STR), weight: STR, warranty: STR, inBoxContents: arr(STR), images: d(arr(STR), "Updates: existing images to keep"),
+        compatibility: arr(STR), weight: STR, warranty: STR, inBoxContents: arr(STR),
+        name: d(STR, "Text of this choice, e.g. Level 7 · 1 hearing aid"), model_level: d(STR, "Manufacturer's level or model"), technology_level: STR, channels: INT, battery: STR,
+        fitting_range: d(STR, "e.g. 10 – 115 dB. Sets fitting_min and fitting_max"), pack: d(STR, "Starts with the number of hearing aids, e.g. 2 hearing aids + charger. Sets pieces and price_per_aid"), images: d(arr(STR), "Updates: existing images to keep"),
     },
     additionalProperties: d(STR, "Any other form key (GET /form-keys?form=Variant)"),
 };
 const PRODUCT_BODY = body({
-    title: STR, short_description: STR, description: d(STR, "HTML"), brand: STR, product_type: d(STR, "Default gadget"),
+    title: STR, short_description: STR, description: d(STR, "HTML"), brand: STR, product_type: d(STR, "Hearing aid (default), CROS system, Charger, Accessory, Care and batteries"),
     category: d(STR, "JSON array of category ids"), tags: d(STR, "JSON array or comma separated"),
     specifications: d(STR, 'JSON: [{"label":"Battery","value":"30 h","group":"Power"}]'),
     isActive: BOOLSTR,
@@ -629,12 +631,13 @@ const PRODUCT_BODY = body({
     "variantImages{n}": d(arr(FILE), "Images for variant n (0-based), e.g. variantImages0, variantImages1"),
 }, ["title", "variants"], { multipart: true });
 add("/product/price-list", "get", op(T_SHOP, "Hearing aid models with prices, by price range", {
-    auth: false, params: [q("styles", STR, "Suitable styles, e.g. RIC,BTE. Sets `suits` on each model")],
-    description: "Ranges come from the settings of type `price_range`. Each range: { range, min, max, models: [{ product_id, variant_id, title, brand, ha_style, technology_level, noiseCancellation, rechargeable, warranty, color, image, price, suits }] }, cheapest first. `price` is the price charged in the cart.",
+    auth: false, params: [q("styles", STR, "Suitable styles, e.g. RIC,BTE. Sets `suits` on each model"), q("db", NUM, "Hearing level of the worse ear in dB HL. Models that are too weak or too strong do not suit")],
+    description: "Ranges come from the settings of type `price_range`. Each range: { range, min, max, models: [{ product_id, variant_id, title, name, model_level, brand, ha_style, styles, technology_level, noiseCancellation, rechargeable, fitting_range, warranty, color, image, pack, pieces, price, price_per_aid, suits }] }, cheapest first. `price` is the price charged in the cart; `price_per_aid` decides the range, so pairs stand next to single hearing aids. Only hearing aids, no accessories.",
 }));
 add("/product", "get", op(T_SHOP, "Products", {
     auth: false,
-    params: [q("id", ID), q("slug"), q("keyword"), q("category", ID), q("status", en("active", "inactive")), q("price_min", NUM), q("price_max", NUM),
+    description: "Hidden products and variants are only returned to staff. The filter `price_range` compares the price per hearing aid.",
+    params: [q("id", ID), q("slug"), q("keyword"), q("category", ID), q("type", STR, "Kinds of product, comma separated: Hearing aid, CROS system, Charger, Accessory, Care and batteries"), q("status", en("active", "inactive"), "Staff only"), q("price_min", NUM), q("price_max", NUM),
         q("vfilters", STR, 'JSON of variant filters, e.g. {"color":["Beige"]}'), q("session_id", ID, "Apply the user's test-session filters"), ...PAGE],
 }));
 add("/product", "post", op(T_SHOP, "Create a product", { auth: STAFF, body: PRODUCT_BODY }));
