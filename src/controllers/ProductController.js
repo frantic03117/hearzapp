@@ -294,13 +294,16 @@ exports.getProducts = async (req, res) => {
         // ----- PAGINATION -----
         const pageNo = Math.max(parseInt(page, 10) || 1, 1);
         const limit = Math.min(Math.max(parseInt(perPage, 10) || 10, 1), 200);
-        const totalDocs = await Product.countDocuments(fdata);
+        // upper and lower case do not matter for filter values ("Resound" finds "ReSound")
+        const collation = { locale: "en", strength: 2 };
+        const totalDocs = await Product.countDocuments(fdata).collation(collation);
         const totalPages = Math.max(Math.ceil(totalDocs / limit), 1);
         const skip = (pageNo - 1) * limit;
 
 
         // ----- FETCH PRODUCTS -----
         const products = await Product.find(fdata)
+            .collation(collation)
             .populate("category")
             .sort({ createdAt: -1, _id: -1 })
             .skip(skip)

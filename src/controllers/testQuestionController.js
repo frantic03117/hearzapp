@@ -1,6 +1,7 @@
 const { default: mongoose } = require('mongoose');
 const GroupQuestionAttempts = require('../models/GroupQuestionAttempts');
 const MedicalTest = require('../models/MedicalTest');
+const Product = require('../models/Product');
 const Setting = require('../models/Setting');
 const TestAttempt = require('../models/TestAttempt');
 const TestQuestion = require('../models/TestQuestion');
@@ -206,6 +207,12 @@ exports.product_suggestion_filter_question = async (req, res) => {
             : [];
         const byKey = new Map();
         for (const st of settings) (byKey.get(st.type) || byKey.set(st.type, []).get(st.type)).push(st);
+        if (byKey.has("brand")) {
+            // only brands that have a product in the shop
+            const brands = await remember("questions", "filter-brands", 60 * 1000, () => Product.distinct("variants.brand", { isActive: { $ne: false } }));
+            const inShop = new Set(brands.map((b) => String(b).trim().toLowerCase()));
+            byKey.set("brand", byKey.get("brand").filter((st) => inShop.has(String(st.media_value ?? "").trim().toLowerCase())));
+        }
         byKey.get("price_range")?.sort((a, b) => parseInt(a.media_value, 10) - parseInt(b.media_value, 10));
         const selected = (key) => sessionFilters.find((f) => f.key_name === key)?.key_value ?? null;
 

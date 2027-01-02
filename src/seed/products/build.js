@@ -16,9 +16,9 @@ const spec = ([label, value, group = null]) => ({ label, value, group });
 const drop = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== ""));
 const rangeText = (range) => (range ? `${range[0]} – ${range[1]} dB` : undefined);
 
-function aidVariant(list, aid, { level, style, pack, price, range, channels, warranty, battery, code, name }) {
+function aidVariant(list, aid, { level, style, pack, packCode, price, range, channels, warranty, battery, connectivity, code, name }) {
     const v = {
-        sku: [list.code, aid.code, code, pack === KIT ? "KIT" : null].filter(Boolean).join("-"),
+        sku: [list.code, aid.code, code, packCode].filter(Boolean).join("-"),
         name,
         model_level: level,
         ha_style: style,
@@ -29,7 +29,7 @@ function aidVariant(list, aid, { level, style, pack, price, range, channels, war
         fitting_range: rangeText(range),
         battery: battery ?? aid.battery,
         rechargeable: aid.rechargeable === undefined ? undefined : aid.rechargeable ? "Yes" : "No",
-        connectivity: aid.connectivity,
+        connectivity: connectivity === undefined ? aid.connectivity : connectivity, // null = this level has none
         waterResistance: aid.water,
         warranty,
         price_list: list.source,
@@ -49,16 +49,17 @@ function aidProduct(list, aid) {
             }));
         }
     } else {
+        const packs = aid.packs || [{ text: aid.pack || SINGLE, prices: aid.single }, { text: KIT, code: "KIT", prices: aid.kit }].filter((p) => p.prices);
         // lowest level first: the list of the app shows the first price
         for (const i of aid.levels.map((_, n) => n).reverse()) {
             const lv = aid.levels[i];
-            for (const [prices, pack] of [[aid.single, aid.pack || SINGLE], [aid.kit, KIT]]) {
-                if (!prices || prices[i] == null) continue;
+            for (const { text: pack, code: packCode, prices } of packs) {
+                if (prices[i] == null) continue;
                 for (const style of aid.styles) {
                     variants.push(aidVariant(list, aid, {
-                        level: lv.level, style, pack, price: prices[i], range: aid.range, channels: lv.channels, warranty: lv.warranty,
+                        level: lv.level, style, pack, packCode, price: prices[i], range: aid.range, channels: lv.channels, warranty: lv.warranty, connectivity: lv.connectivity,
                         code: [lv.level.toUpperCase(), aid.styles.length > 1 ? style : null].filter(Boolean).join("-"),
-                        name: [`Level ${lv.level}`, aid.styles.length > 1 ? style : null, pack === SINGLE && !aid.kit ? null : pack].filter(Boolean).join(" · "),
+                        name: [/^\d/.test(lv.level) ? `Level ${lv.level}` : lv.level, aid.styles.length > 1 ? style : null, pack === SINGLE && packs.length === 1 ? null : pack].filter(Boolean).join(" · "),
                     }));
                 }
             }
@@ -111,7 +112,10 @@ function itemProduct(list, item) {
     };
 }
 
-const LISTS = { starkey: require("./starkey"), signia: require("./signia"), widex: require("./widex") };
+const LISTS = {
+    starkey: require("./starkey"), signia: require("./signia"), widex: require("./widex"),
+    beltone: require("./beltone"), resound: require("./resound"), phonak: require("./phonak"), unitron: require("./unitron"),
+};
 
 /** All products of the chosen brands, hearing aids first. */
 function buildProducts(brands = Object.keys(LISTS)) {

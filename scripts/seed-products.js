@@ -1,10 +1,14 @@
 /**
- * Saves the products of the Starkey, Signia and Widex price lists (src/seed/products).
+ * Saves the products of the manufacturers' price lists (src/seed/products):
+ * Starkey, Signia, Widex, Beltone, ReSound, Phonak and Unitron.
  *
  *   npm run seed-products -- --dry-run          shows what would be saved, writes nothing
  *   npm run seed-products                       adds the products that are not there yet
  *   npm run seed-products -- --brand signia     only this brand (or "starkey,widex")
  *   npm run seed-products -- --hidden           new products stay hidden until you switch them on in the admin panel
+ *   npm run seed-products -- --brand phonak,unitron --approved
+ *                                               shows these brands in the app. They are saved hidden, because Sonova
+ *                                               wants to give written approval before its products are shown online
  *   npm run seed-products -- --update           also writes changed prices and new variants into products saved earlier
  *
  * Safe to run again. Photos, stock, offer prices, texts and hidden products you changed in the admin panel are kept.
@@ -16,7 +20,7 @@ const Product = require("../src/models/Product");
 const Category = require("../src/models/Category");
 const Setting = require("../src/models/Setting");
 const VariantKey = require("../src/models/VariantKey");
-const { LISTS, CATEGORY, SINGLE, KIT, buildProducts } = require("../src/seed/products/build");
+const { LISTS, CATEGORY, buildProducts } = require("../src/seed/products/build");
 
 const args = process.argv.slice(2);
 const flag = (name) => args.includes(`--${name}`);
@@ -28,7 +32,7 @@ const FORM_KEYS = [
     ["name", "Variant name", "text"], ["model_level", "Model level", "text"], ["technology_level", "Technology level", "select"], ["pack", "Pack", "select"],
     ["channels", "Channels", "number"], ["fitting_range", "Fitting range", "text"], ["battery", "Battery", "text"],
 ];
-const OPTIONS = { ha_style: ["ITE"], pack: [SINGLE, KIT], waterResistance: ["IP68"], brand: Object.values(LISTS).map((l) => l.brand), technology_level: ["Basic", "Advance", "Premium", "World's Best"] };
+const OPTIONS = { ha_style: ["ITE"], pack: [...new Set(buildProducts().flatMap((p) => p.variants.map((v) => v.pack)).filter(Boolean))].sort(), waterResistance: ["IP68"], brand: Object.values(LISTS).map((l) => l.brand), technology_level: ["Basic", "Advance", "Premium", "World's Best"] };
 /** Variant fields that come from the price list and are renewed by --update */
 const LIST_FIELDS = ["name", "model_level", "technology_level", "pack", "pieces", "price", "price_per_aid", "channels", "fitting_range", "fitting_min", "fitting_max", "battery", "warranty", "price_list"];
 
@@ -92,12 +96,16 @@ function renew(product, fresh) {
 }
 
 (async () => {
-    const unknownArg = args.find((a) => a.startsWith("--") && !["--dry-run", "--brand", "--hidden", "--update"].includes(a));
+    const unknownArg = args.find((a) => a.startsWith("--") && !["--dry-run", "--brand", "--hidden", "--update", "--approved"].includes(a));
     if (unknownArg) throw new Error(`Unknown option ${unknownArg}`);
     const brands = flag("brand") ? String(value("brand") ?? "").toLowerCase().split(",").map((b) => b.trim()).filter(Boolean) : Object.keys(LISTS);
     const wrong = brands.filter((b) => !LISTS[b]);
     if (!brands.length || wrong.length) throw new Error(`--brand must be one of: ${Object.keys(LISTS).join(", ")}`);
 
+    if (flag("approved") && (!flag("brand") || brands.some((b) => !LISTS[b].approval))) throw new Error("--approved needs --brand with the brands that gave their approval, e.g. --brand phonak,unitron --approved");
+    if (flag("approved") && flag("hidden")) throw new Error("Use --approved or --hidden, not both");
+
+    const needsApproval = new Map(Object.values(LISTS).filter((l) => l.approval).map((l) => [l.brand, l.approval]));
     const products = buildProducts(brands);
     await mongoose.connect(MONGO_URL);
     console.log(`Database "${mongoose.connection.name}"${dry ? " (dry run, nothing is written)" : ""}`);
@@ -107,11 +115,15 @@ function renew(product, fresh) {
     if (setup.length) console.log(`Added for the product form: ${setup.join(", ")}`);
 
     const saved = new Map((await Product.find({ seed_key: { $in: products.map((p) => p.seed_key) } })).map((p) => [p.seed_key, p]));
-    const count = { added: 0, variants: 0, changed: 0, same: 0 };
+    const count = { added: 0, variants: 0, hidden: 0, shown: 0, changed: 0, same: 0 };
     // the shop shows the newest first, so the last one in the list is saved first
     for (const p of [...products].reverse()) {
         const old = saved.get(p.seed_key);
         if (old) {
+            if (flag("approved") && !old.isActive) {
+                if (!dry) await Product.updateOne({ _id: old._id }, { isActive: true });
+                count.shown++;
+            }
             const changes = flag("update") ? renew(old, p) : [];
             const modified = flag("update") && old.isModified();
             if (modified && !dry) await old.save();
@@ -121,15 +133,18 @@ function renew(product, fresh) {
         }
         count.added++;
         count.variants += p.variants.length;
+        const isActive = !flag("hidden") && (flag("approved") || !needsApproval.has(p.brand));
+        if (!isActive) count.hidden++;
         if (dry) {
             const prices = p.variants.map((v) => v.price);
-            console.log(`  + ${p.title} [${p.product_type}] ${p.variants.length} variant(s), ₹${Math.min(...prices)} – ₹${Math.max(...prices)}`);
+            console.log(`  + ${p.title} [${p.product_type}] ${p.variants.length} variant(s), ₹${Math.min(...prices)} – ₹${Math.max(...prices)}${isActive ? "" : " (hidden)"}`);
         } else {
-            await Product.create({ ...p, slug: await freeSlug(p.title), category: categories[p.product_type] ? [categories[p.product_type]] : [], isActive: !flag("hidden") });
+            await Product.create({ ...p, slug: await freeSlug(p.title), category: categories[p.product_type] ? [categories[p.product_type]] : [], isActive });
         }
     }
-    console.log(`${dry ? "Would add" : "Added"} ${count.added} products with ${count.variants} variants. Changed: ${count.changed}. Already there: ${count.same}.`);
+    console.log(`${dry ? "Would add" : "Added"} ${count.added} products with ${count.variants} variants${count.hidden ? ` (${count.hidden} of them hidden)` : ""}. ${flag("approved") ? `Shown now: ${count.shown}. ` : ""}Changed: ${count.changed}. Already there: ${count.same}.`);
     if (count.same && !flag("update")) console.log("Use --update to write new prices into products that are already there.");
+    if (!flag("approved")) for (const [brand, why] of needsApproval) if (products.some((p) => p.brand === brand)) console.log(`${brand}: new products are saved hidden. ${why}.`);
     await mongoose.disconnect();
 })().catch(async (e) => {
     console.error(`Not finished: ${e.message}`);
